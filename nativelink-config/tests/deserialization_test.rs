@@ -999,3 +999,68 @@ fn platform_router_spec_parses_a_placed_route_and_its_placer() {
         .is_err()
     );
 }
+
+/// The presence rule (`reach`) of a `platform_router`: its children's reads
+/// and copy targets, the source, and the verified directories' default
+/// lifetime; a misspelt field is refused.
+#[test]
+fn platform_router_spec_parses_its_reach() {
+    use nativelink_config::cas_server::SchedulerConfig;
+    use nativelink_config::schedulers::SchedulerSpec;
+
+    let config = r#"{
+        name: "ROUTER",
+        platform_router: {
+            routes: [],
+            default_scheduler: "BUILDBUDDY",
+            reach: {
+                source: "REACH_ALL",
+                children: { BUILDBUDDY: { reads: ["BB"], copy_to: ["BB"] } },
+            },
+        },
+    }"#;
+    let parsed: SchedulerConfig = serde_json5::from_str(config).unwrap();
+    let SchedulerSpec::PlatformRouter(spec) = parsed.spec else {
+        panic!("expected a platform_router spec, got {:?}", parsed.spec);
+    };
+    let reach = spec.reach.expect("the reach");
+    assert_eq!(reach.source, "REACH_ALL");
+    assert_eq!(reach.children["BUILDBUDDY"].reads, vec!["BB"]);
+    assert_eq!(reach.children["BUILDBUDDY"].copy_to, vec!["BB"]);
+    assert_eq!(reach.verified_ttl_s, 300);
+    assert!(
+        serde_json5::from_str::<SchedulerConfig>(
+            r#"{ name: "R", platform_router: { routes: [], reach: { source: "S", child: {} } } }"#,
+        )
+        .is_err()
+    );
+}
+
+/// A `health` tier (its defaults) and a `fast_slow_union` store parse; a
+/// misspelt health field is refused.
+#[test]
+fn health_and_fast_slow_union_specs_parse() {
+    use nativelink_config::stores::{StoreDirection, StoreSpec};
+
+    let health: StoreSpec =
+        serde_json5::from_str(r#"{ health: { name: "bb", backend: { noop: {} } } }"#).unwrap();
+    let StoreSpec::Health(spec) = health else {
+        panic!("expected a health spec, got {health:?}");
+    };
+    assert_eq!(
+        (spec.name.as_str(), spec.timeout_s, spec.recheck_s),
+        ("bb", 10, 30)
+    );
+    let union: StoreSpec = serde_json5::from_str(
+        r#"{ fast_slow_union: { fast: { noop: {} }, slow: { noop: {} }, slow_direction: "read_only" } }"#,
+    )
+    .unwrap();
+    let StoreSpec::FastSlowUnion(spec) = union else {
+        panic!("expected a fast_slow_union spec, got {union:?}");
+    };
+    assert_eq!(spec.slow_direction, StoreDirection::ReadOnly);
+    assert!(
+        serde_json5::from_str::<StoreSpec>(r"{ health: { backend: { noop: {} }, recheck: 1 } }")
+            .is_err()
+    );
+}

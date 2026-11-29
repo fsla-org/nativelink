@@ -88,6 +88,9 @@ pub struct FastSlowStore {
     /// See [`FastSlowSpec::leader_inactivity_timeout_s`]. `None` never
     /// times a fill out.
     leader_inactivity_timeout: Option<Duration>,
+    /// Presence is either tier's, whatever the slow store's direction
+    /// (`fast_slow_union`, fsla-routing fork).
+    union_presence: bool,
 }
 
 /// One slow-store write in flight. `has()` waiters wait on `size` for as
@@ -255,7 +258,23 @@ impl Drop for LoaderGuard<'_> {
 
 impl FastSlowStore {
     pub fn new(spec: &FastSlowSpec, fast_store: Store, slow_store: Store) -> Arc<Self> {
+        Self::new_with_presence(spec, fast_store, slow_store, false)
+    }
+
+    /// A `fast_slow_union` store (fsla-routing fork): presence is either
+    /// tier's, whatever the slow store's direction.
+    pub fn new_union(spec: &FastSlowSpec, fast_store: Store, slow_store: Store) -> Arc<Self> {
+        Self::new_with_presence(spec, fast_store, slow_store, true)
+    }
+
+    fn new_with_presence(
+        spec: &FastSlowSpec,
+        fast_store: Store,
+        slow_store: Store,
+        union_presence: bool,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
+            union_presence,
             fast_store,
             fast_direction: spec.fast_direction,
             slow_store,
@@ -763,10 +782,16 @@ impl StoreDriver for FastSlowStore {
         // The two lookups stay sequential on purpose: the slow store is
         // asked only about the fast store's misses, so the second round
         // trip is paid on a shrinking share of keys instead of every key.
-        if matches!(
-            self.slow_direction,
-            StoreDirection::ReadOnly | StoreDirection::Get
-        ) {
+        //
+        // A union store (fsla-routing fork) answers the same way whatever
+        // its slow store's direction: its tiers may each lack what the other
+        // holds (a write skipped while one was down is never replayed).
+        if self.union_presence
+            || matches!(
+                self.slow_direction,
+                StoreDirection::ReadOnly | StoreDirection::Get
+            )
+        {
             self.fast_store.has_with_results(key, results).await?;
             let missing: Vec<usize> = results
                 .iter()

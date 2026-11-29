@@ -490,6 +490,48 @@ pub enum StoreSpec {
     ///
     FastSlow(Box<FastSlowSpec>),
 
+    /// A `fast_slow` store whose presence is EITHER tier's (fsla-routing
+    /// fork): `has` asks the fast store, then the slow store for the fast
+    /// store's misses, whatever the slow store's direction. Everything else is
+    /// `fast_slow`'s. For tiers that may lack what another holds -- a write
+    /// skipped while a tier was down (a `health` tier) is never replayed, so a
+    /// slow tier is no longer a superset of its fast tier, and a blob either
+    /// holds is present.
+    ///
+    /// ***Example JSON Config:***
+    /// ```json
+    /// "fast_slow_union": {
+    ///   "fast": { "ref_store": { "name": "SSD" } },
+    ///   "slow": { "ref_store": { "name": "BIG_DISK" } }
+    /// }
+    /// ```
+    ///
+    FastSlowUnion(Box<FastSlowSpec>),
+
+    /// A tier with a health state (fsla-routing fork). A call to the backend
+    /// that fails for a reason of the tier's own -- not `NotFound`,
+    /// `InvalidArgument`, `OutOfRange`, `AlreadyExists`, `FailedPrecondition`
+    /// or `Cancelled` -- or that moves nothing for `timeout_s`, marks the tier
+    /// DOWN. While down it is absent, at once: `has` reports every key
+    /// missing, a read is `NotFound`, and a write is drained and skipped,
+    /// never replayed. Every `recheck_s` a probe in the background (an
+    /// existence check of one key) asks the tier, and an answer brings it back
+    /// as it is, with no resync: content addressing means it can only lack
+    /// blobs. So a store composed over health tiers never fails, and no caller
+    /// waits past `timeout_s` once, because one tier is unreachable.
+    ///
+    /// ***Example JSON Config:***
+    /// ```json
+    /// "health": {
+    ///   "name": "buildbuddy",
+    ///   "timeout_s": 10,
+    ///   "recheck_s": 30,
+    ///   "backend": { "grpc": { "instance_name": "", "endpoints": [{ "address": "grpcs://remote.example.com" }], "store_type": "cas" } }
+    /// }
+    /// ```
+    ///
+    Health(Box<HealthSpec>),
+
     /// Shards the data to multiple stores. This is useful for cases
     /// when you want to distribute the load across multiple stores.
     /// The digest hash is used to determine which store to send the
@@ -683,10 +725,11 @@ impl StoreSpec {
                 spec.backend.visit_grpc_specs(visitor);
                 spec.cas_store.visit_grpc_specs(visitor);
             }
-            Self::FastSlow(spec) => {
+            Self::FastSlow(spec) | Self::FastSlowUnion(spec) => {
                 spec.fast.visit_grpc_specs(visitor);
                 spec.slow.visit_grpc_specs(visitor);
             }
+            Self::Health(spec) => spec.backend.visit_grpc_specs(visitor),
             Self::Shard(spec) => {
                 for shard in &spec.stores {
                     shard.store.visit_grpc_specs(visitor);
@@ -722,10 +765,11 @@ impl StoreSpec {
                 spec.backend.visit_grpc_specs_mut(visitor);
                 spec.cas_store.visit_grpc_specs_mut(visitor);
             }
-            Self::FastSlow(spec) => {
+            Self::FastSlow(spec) | Self::FastSlowUnion(spec) => {
                 spec.fast.visit_grpc_specs_mut(visitor);
                 spec.slow.visit_grpc_specs_mut(visitor);
             }
+            Self::Health(spec) => spec.backend.visit_grpc_specs_mut(visitor),
             Self::Shard(spec) => {
                 for shard in &mut spec.stores {
                     shard.store.visit_grpc_specs_mut(visitor);
@@ -1147,6 +1191,47 @@ pub struct FastSlowSpec {
     /// `0` (the default) keeps today's behavior: no inactivity bound.
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub leader_inactivity_timeout_s: usize,
+}
+
+const fn default_health_timeout_s() -> u64 {
+    10
+}
+
+const fn default_health_recheck_s() -> u64 {
+    30
+}
+
+/// See [`StoreSpec::Health`].
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct HealthSpec {
+    /// The tier's name in the log lines of its health.
+    #[serde(default)]
+    pub name: String,
+
+    /// The tier.
+    pub backend: StoreSpec,
+
+    /// How long a call may go without an answer (`has`) or without moving
+    /// a byte (a read or a write) before the tier is down; a write that moved
+    /// every byte gets six times this to be committed (a disk's sync under
+    /// load). Zero: no bound, only errors take the tier down.
+    /// Default: 10.
+    #[serde(
+        default = "default_health_timeout_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub timeout_s: u64,
+
+    /// How often a down tier is probed in the background to see whether it
+    /// answers again.
+    /// Default: 30.
+    #[serde(
+        default = "default_health_recheck_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub recheck_s: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy)]

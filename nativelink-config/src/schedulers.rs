@@ -785,6 +785,65 @@ pub struct PlatformRouterSpec {
     /// Default: unset.
     #[serde(default)]
     pub placer: Option<PlacerSpec>,
+
+    /// THE PRESENCE RULE: before an action goes to a child, every input it
+    /// reads sits in a store that child reads, else the router copies it
+    /// there (`ReachSpec`). Unset: actions go to their children unchecked.
+    /// Default: unset.
+    #[serde(default)]
+    pub reach: Option<ReachSpec>,
+}
+
+const fn default_reach_verified_ttl_s() -> u64 {
+    300
+}
+
+/// What one child scheduler's executors read, as the router reaches it.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct ChildReachSpec {
+    /// The stores (top-level `stores` names) the child's executors read that
+    /// the router reaches too, nearest first: an input present in any of
+    /// them is present to the child. A tier only the executor reaches (its
+    /// own disk) is not listed: it is a cache in front of these.
+    pub reads: Vec<String>,
+
+    /// The stores a missing input may be copied into, nearest first: the
+    /// first that is up (a `health` store that is down is passed over)
+    /// takes it. Each is one the child reads.
+    pub copy_to: Vec<String>,
+}
+
+/// THE PRESENCE RULE of a `platform_router` (fsla-routing fork): before the
+/// router hands an action to a child it names here, it reads the action's
+/// inputs -- the Action, its Command and every blob of its input tree --
+/// from `source`, finds those none of the child's `reads` holds, copies each
+/// from `source` into the first of the child's `copy_to` that is up, and only
+/// then hands the action on; an input no store holds fails the action with
+/// `FailedPrecondition` naming it. A child it does not name is handed its
+/// actions unchecked. Each copy is logged with its bytes.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct ReachSpec {
+    /// The store reading every copy the router reaches (a union of its
+    /// tiers): the action's inputs are read here, and copies come from here.
+    pub source: String,
+
+    /// Each child's reach, by the child's scheduler name.
+    #[serde(default)]
+    pub children: HashMap<String, ChildReachSpec>,
+
+    /// How long a directory whose whole tree was found in (or copied into)
+    /// a child's reach is taken as still there, so an action sharing it is
+    /// not checked again. Zero: every action checks its whole tree.
+    /// Default: 300.
+    #[serde(
+        default = "default_reach_verified_ttl_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub verified_ttl_s: u64,
 }
 
 const fn default_historical_resource_refresh_interval_s() -> u64 {

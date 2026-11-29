@@ -124,7 +124,7 @@ async fn inner_scheduler_factory<S: BuildHasher + Sync>(
         // child's worker API is served under the child's name, not here.
         SchedulerSpec::PlatformRouter(spec) => (
             Some(Arc::new(
-                PlatformRouterScheduler::new(spec, schedulers)
+                PlatformRouterScheduler::new_with_stores(spec, schedulers, Some(store_manager))
                     .err_tip(|| "In PlatformRouterScheduler construction")?,
             )),
             None,

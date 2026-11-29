@@ -44,6 +44,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
+use crate::platform_router_reach::Reach;
+use nativelink_store::store_manager::StoreManager;
 
 /// Where a route sends an action: one child, or the placer's choice among
 /// several.
@@ -92,7 +94,11 @@ impl Placer {
             timeout: Duration::from_secs(spec.timeout_s.max(1)),
             max_retries: spec.max_retries,
             check_interval: Duration::from_secs(spec.check_interval_s.max(1)),
-            headers: spec.headers.iter().map(|name| name.to_lowercase()).collect(),
+            headers: spec
+                .headers
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect(),
         }
     }
 
@@ -230,6 +236,9 @@ struct Shared {
     /// How long a child may take to answer (`child_timeout_s`); None: no limit.
     child_timeout: Option<Duration>,
     placer: Option<Placer>,
+    /// THE PRESENCE RULE (`ReachSpec`): what each child reads, and the copy
+    /// of an input it lacks before the action goes to it.
+    reach: Option<Reach>,
     /// The child each recently added operation went to, by client operation id.
     operations: Mutex<LruCache<OperationId, usize>>,
     /// Each recently placed operation, by the id the client knows.
@@ -274,6 +283,21 @@ impl Shared {
             self.child_names[child],
             limit.as_secs()
         ))
+    }
+
+    /// THE PRESENCE RULE before an action goes to `child` (a no-op without
+    /// `reach` or for a child it does not name).
+    async fn ensure_reach(&self, child: usize, action_info: &ActionInfo) -> Result<(), Error> {
+        let Some(reach) = &self.reach else {
+            return Ok(());
+        };
+        if !reach.covers(child) {
+            return Ok(());
+        }
+        reach
+            .ensure(child, &self.child_names[child], action_info)
+            .await
+            .map(|_| ())
     }
 
     fn placer(&self) -> Result<&Placer, Error> {
@@ -376,6 +400,7 @@ impl Shared {
                 "platform_router placed action"
             );
             let added = async {
+                self.ensure_reach(child, &placement.action_info).await?;
                 let result = self
                     .bounded(
                         child,
@@ -514,10 +539,20 @@ impl core::fmt::Debug for PlatformRouterScheduler {
 }
 
 impl PlatformRouterScheduler {
-    /// `schedulers` must hold every scheduler the spec names, by name.
+    /// `schedulers` must hold every scheduler the spec names, by name. A spec
+    /// with `reach` needs its stores: `new_with_stores`.
     pub fn new<S: BuildHasher>(
         spec: &PlatformRouterSpec,
         schedulers: &HashMap<String, Arc<dyn KnownPlatformPropertyProvider>, S>,
+    ) -> Result<Self, Error> {
+        Self::new_with_stores(spec, schedulers, None)
+    }
+
+    /// As `new`, the `reach` stores (`ReachSpec`) found in `store_manager`.
+    pub fn new_with_stores<S: BuildHasher>(
+        spec: &PlatformRouterSpec,
+        schedulers: &HashMap<String, Arc<dyn KnownPlatformPropertyProvider>, S>,
+        store_manager: Option<&StoreManager>,
     ) -> Result<Self, Error> {
         let mut child_names: Vec<String> = Vec::new();
         let mut children: Vec<Arc<dyn KnownPlatformPropertyProvider>> = Vec::new();
@@ -586,6 +621,19 @@ impl PlatformRouterScheduler {
         }
         let capacity = NonZeroUsize::new(spec.max_tracked_operations)
             .err_tip(|| "platform_router max_tracked_operations must be above zero")?;
+        let reach = match (&spec.reach, store_manager) {
+            (None, _) => None,
+            (Some(_), None) => {
+                return Err(make_input_err!(
+                    "platform_router reach needs the server's stores (PlatformRouterScheduler::new_with_stores)"
+                ));
+            }
+            (Some(reach), Some(store_manager)) => Some(Reach::new(
+                reach,
+                |name| child_names.iter().position(|known| known == name),
+                store_manager,
+            )?),
+        };
         Ok(Self {
             routes,
             default_child,
@@ -596,6 +644,7 @@ impl PlatformRouterScheduler {
                 child_timeout: (spec.child_timeout_s != 0)
                     .then(|| Duration::from_secs(spec.child_timeout_s)),
                 placer: spec.placer.as_ref().map(Placer::new),
+                reach,
                 operations: Mutex::new(LruCache::new(capacity)),
                 placements: Mutex::new(LruCache::new(capacity)),
                 routed_actions: AtomicU64::new(0),
@@ -716,6 +765,10 @@ impl PlatformRouterScheduler {
         };
         let name = &shared.child_names[child];
         debug!(child = name, digest = %action_info.digest(), "platform_router routing action");
+        shared
+            .ensure_reach(child, &action_info)
+            .await
+            .err_tip(|| format!("In PlatformRouterScheduler::add_action to '{name}'"))?;
         let result = shared
             .bounded(
                 child,

@@ -41,10 +41,10 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
-use nativelink_util::telemetry::ClientHeaders;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
+use nativelink_util::telemetry::ClientHeaders;
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
@@ -211,6 +211,7 @@ fn spec(routes: Vec<PlatformRoute>, default_scheduler: Option<&str>) -> Platform
         max_tracked_operations: 100,
         child_timeout_s: 0,
         placer: None,
+        reach: None,
     }
 }
 
@@ -741,6 +742,7 @@ fn placed_spec(placer: &str, place: &[&str], max_retries: u32) -> PlatformRouter
             check_interval_s: 1,
             headers: vec!["X-Fsla-Time-Value".to_string()],
         }),
+        reach: None,
     }
 }
 
@@ -1126,11 +1128,17 @@ async fn the_placer_is_handed_the_named_client_headers() -> Result<(), Error> {
         ("authorization".to_string(), "secret".to_string()),
     ])));
     router
-        .add_action(OperationId::default(), action_with(&[("gpu_arch", "sm_90a")]))
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
         .with_context(opentelemetry::Context::current().with_value(headers))
         .await?;
     router
-        .add_action(OperationId::default(), action_with(&[("gpu_arch", "sm_90a")]))
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
         .await?;
     let places = placer.of("place");
     assert_eq!(places[0]["headers"], json!({"x-fsla-time-value": "0"}));

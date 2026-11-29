@@ -33,6 +33,7 @@ use crate::fast_slow_store::FastSlowStore;
 use crate::filesystem_store::FilesystemStore;
 use crate::gcs_store::GcsStore;
 use crate::grpc_store::GrpcStore;
+use crate::health_store::{HealthStore, is_fault};
 use crate::memory_store::MemoryStore;
 use crate::mongo_store::ExperimentalMongoStore;
 use crate::noop_store::NoopStore;
@@ -122,6 +123,23 @@ pub fn store_factory<'a>(
                 store_factory(&spec.fast, store_manager, None).await?,
                 store_factory(&spec.slow, store_manager, None).await?,
             ),
+            StoreSpec::FastSlowUnion(spec) => FastSlowStore::new_union(
+                spec,
+                store_factory(&spec.fast, store_manager, None).await?,
+                store_factory(&spec.slow, store_manager, None).await?,
+            ),
+            // A tier that cannot be made now (an unreachable disk, a refused
+            // connection) is down from the start, never the server's failure:
+            // its probes make it again.
+            StoreSpec::Health(spec) => {
+                match store_factory(&spec.backend, store_manager, None).await {
+                    Ok(backend) => HealthStore::new(spec, backend),
+                    Err(error) if is_fault(&error) => {
+                        HealthStore::new_unbuilt(spec, store_manager.clone(), &error)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             StoreSpec::Filesystem(spec) => <FilesystemStore>::new(spec).await?,
             StoreSpec::RefStore(spec) => RefStore::new(spec, Arc::downgrade(store_manager)),
             StoreSpec::SizePartitioning(spec) => SizePartitioningStore::new(
