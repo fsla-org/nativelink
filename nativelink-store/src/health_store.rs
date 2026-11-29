@@ -106,7 +106,10 @@ enum Broke {
 
 impl HealthStore {
     pub fn new(spec: &HealthSpec, backend: Store) -> Arc<Self> {
-        Self::make(spec, Some(backend), None, None)
+        let down = spec
+            .start_down
+            .then(|| "it starts down until a probe answers (start_down)".to_string());
+        Self::make(spec, Some(backend), None, down)
     }
 
     /// A tier whose store could not be made (`why`): down from the start, made

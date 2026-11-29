@@ -146,6 +146,7 @@ fn health_over(
             backend: StoreSpec::Memory(MemorySpec::default()),
             timeout_s,
             recheck_s,
+            start_down: false,
         },
         Store::new(backend.clone()),
     );
@@ -234,6 +235,50 @@ async fn a_down_tier_keeps_no_caller_waiting_while_it_is_probed() -> Result<(), 
         "{:?}",
         started.elapsed()
     );
+    Ok(())
+}
+
+// A tier declared `start_down` (a box's own disk, usually away) is absent
+// from its first call, which waits on nothing; its probe brings it in.
+#[nativelink_test]
+async fn a_tier_that_starts_down_keeps_no_caller_waiting_and_joins_on_its_probe()
+-> Result<(), Error> {
+    let backend = Switchable::new();
+    backend.set(HANGING);
+    let health = HealthStore::new(
+        &HealthSpec {
+            name: "box disk".to_string(),
+            backend: StoreSpec::Memory(MemorySpec::default()),
+            timeout_s: 30,
+            recheck_s: 1,
+            start_down: true,
+        },
+        Store::new(backend.clone()),
+    );
+    let store = Store::new(health.clone());
+    assert!(!health.is_up());
+    let digest = digest_of(DATA, 1);
+    let started = std::time::Instant::now();
+    assert_eq!(store.has(digest).await?, None);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        started.elapsed()
+    );
+    // The box comes up: within a recheck a probe finds it and it joins.
+    backend.set(UP);
+    for _ in 0..40 {
+        if health.is_up() {
+            break;
+        }
+        let _ = store.has(digest).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(health.is_up());
+    store
+        .update_oneshot(digest, Bytes::from_static(DATA))
+        .await?;
+    assert_eq!(store.has(digest).await?, Some(DATA.len() as u64));
     Ok(())
 }
 
@@ -393,6 +438,7 @@ async fn a_tier_that_cannot_be_made_at_start_is_down_until_a_probe_makes_it() ->
         }),
         timeout_s: 5,
         recheck_s: 1,
+        start_down: false,
     }));
     let manager = Arc::new(StoreManager::new());
     let store = store_factory(&spec, &manager, None).await?;

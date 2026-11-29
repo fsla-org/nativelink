@@ -646,10 +646,16 @@ const fn default_placer_check_interval_s() -> u64 {
 /// Each request is one JSON object on one line, each answer one line:
 /// - `{"op": "place", "operation", "action_digest", "command_digest",
 ///   "properties", "timeout_s", "candidates", "attempt", "tried", "why",
-///   "headers"}`
+///   "headers", "absent", "program"}`
 ///   -> `{"scheduler": "<one of candidates>"}` or `{"refused": "<why>"}`:
 ///   a refusal fails the action with `FailedPrecondition` carrying the
-///   placer's words;
+///   placer's words. With the router's `reach`, `absent` holds, for each
+///   candidate the presence rule covers, what its reads lack of the
+///   action's inputs -- `{"blobs", "bytes", "reads_up", "copy_to_up"}`, the
+///   copy the presence rule would make before it goes there -- and
+///   `program` the Command's first argument (null where it does not read);
+///   the inputs are walked once for every candidate, and the chosen one's
+///   presence rule reuses that walk;
 /// - `{"op": "check", "operation", "scheduler", "attempt"}` while the action
 ///   waits in its scheduler's queue -> `{}` or `{"fault": "<why>"}`: a fault
 ///   (the scheduler's workers will not come) is treated as a lost attempt;

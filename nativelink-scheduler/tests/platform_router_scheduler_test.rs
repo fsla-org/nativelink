@@ -1045,6 +1045,10 @@ async fn a_failing_exit_and_a_timeout_are_results_never_retried() -> Result<(), 
             (&done[0]["outcome"], &done[0]["retried"]),
             (&json!(outcome), &json!(false))
         );
+        // The child named the operation its own ("MODAL-1"), and the placer
+        // hears of the attempt's end under the id it placed (its reservation's).
+        assert_eq!(done[0]["operation"], placer.of("place")[0]["operation"]);
+        assert_ne!(done[0]["operation"], json!("MODAL-1"));
     }
     Ok(())
 }

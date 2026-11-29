@@ -17,6 +17,7 @@
 //! copied there from a live copy; an input in no store that is up refuses it.
 
 use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,13 +29,15 @@ mod utils {
 use async_trait::async_trait;
 use bytes::Bytes;
 use nativelink_config::schedulers::{
-    ChildReachSpec, PlatformRoute, PlatformRouteValue, PlatformRouterSpec, ReachSpec,
+    ChildReachSpec, PlacerSpec, PlatformRoute, PlatformRouteValue, PlatformRouterSpec, ReachSpec,
 };
 use nativelink_config::stores::{FastSlowSpec, HealthSpec, MemorySpec, StoreDirection, StoreSpec};
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
-use nativelink_proto::build::bazel::remote::execution::v2::{Directory, DirectoryNode, FileNode};
+use nativelink_proto::build::bazel::remote::execution::v2::{
+    Command, Directory, DirectoryNode, FileNode,
+};
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_scheduler::platform_router_scheduler::PlatformRouterScheduler;
 use nativelink_store::fast_slow_store::FastSlowStore;
@@ -42,6 +45,7 @@ use nativelink_store::health_store::HealthStore;
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{ActionInfo, ActionStage, ActionState, OperationId};
+use nativelink_util::background_spawn;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
@@ -54,6 +58,8 @@ use nativelink_util::store_trait::{
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use prost::Message;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use utils::scheduler_utils::{TokioWatchActionStateResult, make_base_action_info};
 
@@ -185,6 +191,7 @@ fn down_tier(name: &str) -> Store {
             backend: StoreSpec::Noop(nativelink_config::stores::NoopSpec::default()),
             timeout_s: 5,
             recheck_s: 300,
+            start_down: false,
         },
         Store::new(Arc::new(Unreachable {})),
     ))
@@ -552,5 +559,171 @@ async fn a_reach_naming_what_is_not_there_is_refused() -> Result<(), Error> {
             || error.message_string().contains("names scheduler"),
         "{error:?}"
     );
+    Ok(())
+}
+
+// -- the survey: the placer's data-movement term ---------------------------------------------------------------------
+
+/// A placer on a Unix socket choosing `choose` for every placement and
+/// keeping each request it was sent.
+struct FakePlacer {
+    socket: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakePlacer {
+    fn start(choose: &'static str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let socket = std::env::temp_dir().join(format!(
+            "nl-reach-placer-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        drop(std::fs::remove_file(&socket));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        background_spawn!("reach_placer", async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let answer = if request["op"] == "place" {
+                    json!({"scheduler": choose})
+                } else {
+                    json!({})
+                };
+                kept.lock().push(request);
+                let mut reply = serde_json::to_vec(&answer).unwrap();
+                reply.push(b'\n');
+                write.write_all(&reply).await.unwrap();
+            }
+        });
+        Self {
+            socket: socket.to_string_lossy().into_owned(),
+            requests,
+        }
+    }
+
+    fn places(&self) -> Vec<Value> {
+        self.requests
+            .lock()
+            .iter()
+            .filter(|r| r["op"] == "place")
+            .cloned()
+            .collect()
+    }
+}
+
+// THE CPU ROUTE placed among BuildBuddy (`CLOUD`, reading BuildBuddy alone)
+// and a box (`BOX`, reading the desk's tier and BuildBuddy).
+fn placed(placer: &FakePlacer) -> PlatformRouterSpec {
+    let mut spec = spec(standard(), 300);
+    spec.routes = vec![PlatformRoute {
+        platform_properties: HashMap::new(),
+        scheduler: String::new(),
+        place: vec!["CLOUD".to_string(), "BOX".to_string()],
+    }];
+    spec.placer = Some(PlacerSpec {
+        socket: placer.socket.clone(),
+        timeout_s: 5,
+        max_retries: 0,
+        check_interval_s: 60,
+        headers: Vec::new(),
+    });
+    spec
+}
+
+// The placer is told, for each candidate, what its reads lack of the
+// action's inputs (the copy the presence rule would make before it goes
+// there): BuildBuddy lacks the desk's blob, the action, its command and
+// their directories; the box lacks nothing. The chosen child's presence rule
+// runs on that survey: chosen, the box gets no copy into BuildBuddy.
+#[nativelink_test]
+async fn the_placer_hears_what_each_candidate_lacks_and_the_choice_copies_only_its_own()
+-> Result<(), Error> {
+    for (choose, copied) in [("BOX", false), ("CLOUD", true)] {
+        let t = tiers(false)?;
+        let on_desk = put_blob(&t.desk, 10, 3000).await?;
+        let in_bb = put_blob(&t.bb, 11, 500).await?;
+        let sub = put_directory(&t.bb, 20, &[in_bb], &[]).await?;
+        let root = put_directory(&t.desk, 21, &[on_desk], &[sub]).await?;
+        let info = action(&t.desk, 30, root, false).await?;
+        let placer = FakePlacer::start(choose);
+        let (cloud, boxed) = (Child::new("CLOUD"), Child::new("BOX"));
+        let router = make_router(&placed(&placer), &t.manager, &cloud, &boxed)?;
+        router
+            .add_action(OperationId::default(), info.clone())
+            .await?;
+        let place = &placer.places()[0];
+        let lacking = 3000 + 40 + 60 + root.size_bytes();
+        assert_eq!(
+            place["absent"]["CLOUD"],
+            json!({"blobs": 4, "bytes": lacking, "reads_up": true, "copy_to_up": true}),
+            "{place}"
+        );
+        assert_eq!(
+            place["absent"]["BOX"],
+            json!({"blobs": 0, "bytes": 0, "reads_up": true, "copy_to_up": true})
+        );
+        // The command blob here is no Command: no program.
+        assert_eq!(place["program"], Value::Null);
+        assert_eq!(
+            (cloud.added(), boxed.added()),
+            (usize::from(copied), usize::from(!copied))
+        );
+        assert_eq!(
+            held(&t.bb, &[on_desk, root, info.digest(), info.command_digest]).await?,
+            vec![copied; 4],
+            "chose {choose}"
+        );
+    }
+    Ok(())
+}
+
+// A candidate whose every read is down is told so (`reads_up` false), with
+// every input absent; the program the step runs comes from its Command.
+#[nativelink_test]
+async fn a_candidate_reading_only_a_down_tier_is_told_so_and_the_program_is_named()
+-> Result<(), Error> {
+    let t = tiers(true)?;
+    let input = put_blob(&t.desk, 10, 3000).await?;
+    let root = put_directory(&t.desk, 21, &[input], &[]).await?;
+    let mut info = action(&t.desk, 30, root, false).await?.as_ref().clone();
+    let command = Command {
+        arguments: vec![
+            "external/bazel_tools/tools/test/generate-xml.sh".to_string(),
+            "test.log".to_string(),
+        ],
+        ..Command::default()
+    };
+    let bytes = Bytes::from(command.encode_to_vec());
+    info.command_digest = digest(77, bytes.len());
+    put(&t.desk, info.command_digest, bytes).await?;
+    let placer = FakePlacer::start("BOX");
+    let mut spec = placed(&placer);
+    spec.reach.as_mut().unwrap().children = vec![
+        child("CLOUD", &["DOWN"], &["DOWN"]),
+        child("BOX", &["DESK", "BB"], &["DESK"]),
+    ]
+    .into_iter()
+    .collect();
+    let (cloud, boxed) = (Child::new("CLOUD"), Child::new("BOX"));
+    let router = make_router(&spec, &t.manager, &cloud, &boxed)?;
+    router
+        .add_action(OperationId::default(), Arc::new(info))
+        .await?;
+    let place = &placer.places()[0];
+    assert_eq!(place["absent"]["CLOUD"]["reads_up"], json!(false));
+    assert_eq!(place["absent"]["CLOUD"]["copy_to_up"], json!(false));
+    assert_eq!(place["absent"]["CLOUD"]["blobs"], json!(4));
+    assert_eq!(place["absent"]["BOX"]["blobs"], json!(0));
+    assert_eq!(
+        place["program"],
+        json!("external/bazel_tools/tools/test/generate-xml.sh")
+    );
+    assert_eq!(boxed.added(), 1);
     Ok(())
 }

@@ -27,7 +27,7 @@ use lru::LruCache;
 use nativelink_config::schedulers::ReachSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_metric::MetricsComponent;
-use nativelink_proto::build::bazel::remote::execution::v2::Directory;
+use nativelink_proto::build::bazel::remote::execution::v2::{Command, Directory};
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::health_store::HealthStore;
 use nativelink_store::store_manager::StoreManager;
@@ -89,6 +89,39 @@ pub(crate) struct ReachReport {
     pub(crate) into: BTreeSet<String>,
     /// The blobs copied, the first `NAMED_COPIES` of them.
     pub(crate) named: Vec<String>,
+}
+
+/// What one child of a survey lacks: its absent inputs (indexes into the
+/// survey's keys), and whether a store it reads, or one a copy may go
+/// into, is up.
+#[derive(Debug, Default)]
+pub(crate) struct ChildAbsent {
+    absent: Vec<usize>,
+    pub(crate) bytes: u64,
+    pub(crate) reads_up: bool,
+    pub(crate) copy_to_up: bool,
+}
+
+impl ChildAbsent {
+    /// Its absent inputs, counted.
+    pub(crate) const fn blobs(&self) -> usize {
+        self.absent.len()
+    }
+}
+
+/// THE SURVEY of one action before it is placed: its inputs read once, and
+/// for each candidate child the presence rule covers, what it lacks -- the
+/// placer's data-movement term, and the chosen child's presence rule
+/// without a second walk.
+#[derive(Debug, Default)]
+pub(crate) struct Survey {
+    keys: Vec<DigestInfo>,
+    walked: Vec<DigestInfo>,
+    unreadable: Vec<DigestInfo>,
+    pub(crate) children: HashMap<usize, ChildAbsent>,
+    /// The Command's first argument (the program the step runs), where the
+    /// Command reads.
+    pub(crate) program: Option<String>,
 }
 
 #[derive(MetricsComponent)]
@@ -224,11 +257,12 @@ impl Reach {
     }
 
     /// The action's inputs, but those under a directory verified recently in
-    /// `child`'s reach: the blobs (sizes above zero: the empty blob is always
-    /// present), the directories read, and the directories no store holds.
+    /// the reach of every one of `children`: the blobs (sizes above zero: the
+    /// empty blob is always present), the directories read, and the
+    /// directories no store holds.
     async fn inputs(
         &self,
-        child: usize,
+        children: &[usize],
         action_info: &ActionInfo,
     ) -> Result<(Vec<DigestInfo>, Vec<DigestInfo>, Vec<DigestInfo>), Error> {
         let now = Instant::now();
@@ -242,7 +276,12 @@ impl Reach {
         while !frontier.is_empty() {
             let todo: Vec<DigestInfo> = frontier
                 .drain(..)
-                .filter(|digest| seen.insert(*digest) && !self.is_verified(child, digest, now))
+                .filter(|digest| {
+                    seen.insert(*digest)
+                        && !children
+                            .iter()
+                            .all(|child| self.is_verified(*child, digest, now))
+                })
                 .collect();
             let source = &self.source.store;
             let fetched: Vec<(DigestInfo, Result<Directory, Error>)> = stream::iter(todo)
@@ -359,22 +398,141 @@ impl Reach {
         ))
     }
 
+    /// THE SURVEY of an action for the placer: its inputs read once, then
+    /// each store any of `candidates` reads asked once, nearest first, for
+    /// the inputs some child reading it still lacks; per child, what none of
+    /// its reads holds. A child whose reads hold every input has the walked
+    /// directories counted as verified in its reach.
+    pub(crate) async fn survey(
+        &self,
+        candidates: &[usize],
+        action_info: &ActionInfo,
+    ) -> Result<Survey, Error> {
+        let covered: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|child| self.children.contains_key(child))
+            .collect();
+        let program =
+            get_and_decode_digest::<Command>(&self.source.store, action_info.command_digest.into())
+                .await
+                .ok()
+                .and_then(|command| command.arguments.into_iter().next());
+        if covered.is_empty() {
+            return Ok(Survey {
+                program,
+                ..Survey::default()
+            });
+        }
+        let (keys, walked, unreadable) = self.inputs(&covered, action_info).await?;
+        let mut absent: HashMap<usize, Vec<bool>> = covered
+            .iter()
+            .map(|child| (*child, vec![true; keys.len()]))
+            .collect();
+        let mut stores: Vec<&Named> = Vec::new();
+        for child in &covered {
+            for named in &self.children[child].reads {
+                if !stores.iter().any(|known| known.name == named.name) {
+                    stores.push(named);
+                }
+            }
+        }
+        for named in stores {
+            let readers: Vec<usize> = covered
+                .iter()
+                .copied()
+                .filter(|child| {
+                    self.children[child]
+                        .reads
+                        .iter()
+                        .any(|read| read.name == named.name)
+                })
+                .collect();
+            let asked: Vec<usize> = (0..keys.len())
+                .filter(|&i| readers.iter().any(|child| absent[child][i]))
+                .collect();
+            if asked.is_empty() {
+                continue;
+            }
+            let found = Self::absent_from(
+                &asked.iter().map(|&i| keys[i]).collect::<Vec<_>>(),
+                core::slice::from_ref(named),
+            )
+            .await;
+            let still: HashSet<usize> = found.into_iter().map(|j| asked[j]).collect();
+            for &i in &asked {
+                if !still.contains(&i) {
+                    for child in &readers {
+                        if let Some(flags) = absent.get_mut(child) {
+                            flags[i] = false;
+                        }
+                    }
+                }
+            }
+        }
+        let mut children = HashMap::new();
+        let now = Instant::now();
+        for child in covered {
+            let reach = &self.children[&child];
+            let lacking: Vec<usize> = absent[&child]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| a.then_some(i))
+                .collect();
+            if lacking.is_empty() && unreadable.is_empty() && self.verified_ttl.is_some() {
+                let mut verified = self.verified.lock();
+                for digest in &walked {
+                    verified.put((child, *digest), now);
+                }
+            }
+            children.insert(
+                child,
+                ChildAbsent {
+                    bytes: lacking.iter().map(|&i| keys[i].size_bytes()).sum(),
+                    absent: lacking,
+                    reads_up: reach.reads.iter().any(Named::is_up),
+                    copy_to_up: reach.copy_to.iter().any(Named::is_up),
+                },
+            );
+        }
+        Ok(Survey {
+            keys,
+            walked,
+            unreadable,
+            children,
+            program,
+        })
+    }
+
     /// THE PRESENCE RULE for one action going to `child`: what it found and
     /// copied, or why the action cannot go (`FailedPrecondition`: an input in
-    /// no store that is up; `Unavailable`: no store took a copy).
+    /// no store that is up; `Unavailable`: no store took a copy). A survey of
+    /// the action that covered `child` stands for its walk and its checks.
     pub(crate) async fn ensure(
         &self,
         child: usize,
         child_name: &str,
         action_info: &ActionInfo,
+        survey: Option<&Survey>,
     ) -> Result<ReachReport, Error> {
         let Some(reach) = self.children.get(&child) else {
             return Ok(ReachReport::default());
         };
         let started = Instant::now();
         self.checked_actions.fetch_add(1, Ordering::Relaxed);
-        let (keys, walked, unreadable) = self.inputs(child, action_info).await?;
-        let absent = Self::absent_from(&keys, &reach.reads).await;
+        let surveyed = survey.and_then(|s| s.children.get(&child).map(|c| (s, c)));
+        let (keys, walked, unreadable, absent) = if let Some((s, c)) = surveyed {
+            (
+                s.keys.clone(),
+                s.walked.clone(),
+                s.unreadable.clone(),
+                c.absent.clone(),
+            )
+        } else {
+            let (keys, walked, unreadable) = self.inputs(&[child], action_info).await?;
+            let absent = Self::absent_from(&keys, &reach.reads).await;
+            (keys, walked, unreadable, absent)
+        };
         let absent_keys: Vec<DigestInfo> = absent.iter().map(|&i| keys[i]).collect();
         let in_source = Self::absent_from(&absent_keys, core::slice::from_ref(&self.source)).await;
         let mut misses: Vec<DigestInfo> = in_source.iter().map(|&i| absent_keys[i]).collect();
@@ -449,6 +607,7 @@ impl Reach {
             copied_bytes = report.copied_bytes,
             into = ?report.into,
             copied_digests = ?report.named,
+            surveyed = surveyed.is_some(),
             ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "platform_router reach: the action's inputs are in its child's reach"
         );

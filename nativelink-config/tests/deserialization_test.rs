@@ -1048,9 +1048,22 @@ fn health_and_fast_slow_union_specs_parse() {
         panic!("expected a health spec, got {health:?}");
     };
     assert_eq!(
-        (spec.name.as_str(), spec.timeout_s, spec.recheck_s),
-        ("bb", 10, 30)
+        (
+            spec.name.as_str(),
+            spec.timeout_s,
+            spec.recheck_s,
+            spec.start_down
+        ),
+        ("bb", 10, 30, false)
     );
+    let away: StoreSpec = serde_json5::from_str(
+        r#"{ health: { name: "box", backend: { noop: {} }, start_down: true } }"#,
+    )
+    .unwrap();
+    let StoreSpec::Health(spec) = away else {
+        panic!("expected a health spec, got {away:?}");
+    };
+    assert!(spec.start_down);
     let union: StoreSpec = serde_json5::from_str(
         r#"{ fast_slow_union: { fast: { noop: {} }, slow: { noop: {} }, slow_direction: "read_only" } }"#,
     )

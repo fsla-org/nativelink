@@ -92,6 +92,9 @@ fn get_config() -> Result<CasConfig, Error> {
     CasConfig::try_from_json5_file(&args.config_file)
 }
 
+/// Each runtime worker thread's stack (fsla-routing fork).
+const RUNTIME_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     install_default_rustls_crypto_provider();
 
@@ -104,7 +107,11 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let _ = nativelink_worker::qos::set_user_initiated();
 
     #[expect(clippy::disallowed_methods, reason = "starting main runtime")]
+    // fsla-routing: a router's store chains nest one `fast_slow_union` per
+    // tier (each behind its `health` state), and the reach's own-tier copies
+    // add more; the default 2 MiB worker stack overflowed at six tiers.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(RUNTIME_STACK_BYTES)
         .on_thread_start(|| {
             let _ = nativelink_worker::qos::set_user_initiated();
         })

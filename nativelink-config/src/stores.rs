@@ -1232,6 +1232,13 @@ pub struct HealthSpec {
         deserialize_with = "convert_duration_with_shellexpand"
     )]
     pub recheck_s: u64,
+
+    /// The tier starts down -- absent at once -- and joins when its first
+    /// probe answers, so no caller waits `timeout_s` on a tier that is
+    /// usually away (a rented box's own disk, reached while the box is up).
+    /// Default: false.
+    #[serde(default)]
+    pub start_down: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy)]

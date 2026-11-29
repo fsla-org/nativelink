@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -44,7 +44,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
-use crate::platform_router_reach::Reach;
+use crate::platform_router_reach::{Reach, Survey};
 use nativelink_store::store_manager::StoreManager;
 
 /// Where a route sends an action: one child, or the placer's choice among
@@ -220,6 +220,10 @@ struct PlacementState {
 struct Placement {
     /// The operation's id as the client knows it: its first attempt's.
     client_operation_id: OperationId,
+    /// The operation's id as the placer knows it, every attempt: the id the
+    /// router was handed, before a child that names its own (a grpc child)
+    /// renamed it for the client.
+    placer_id: OperationId,
     action_info: Arc<ActionInfo>,
     candidates: Vec<usize>,
     /// The client headers the placer is handed (`PlacerSpec::headers`), from
@@ -286,8 +290,14 @@ impl Shared {
     }
 
     /// THE PRESENCE RULE before an action goes to `child` (a no-op without
-    /// `reach` or for a child it does not name).
-    async fn ensure_reach(&self, child: usize, action_info: &ActionInfo) -> Result<(), Error> {
+    /// `reach` or for a child it does not name), on the action's survey where
+    /// it was placed.
+    async fn ensure_reach(
+        &self,
+        child: usize,
+        action_info: &ActionInfo,
+        survey: Option<&Survey>,
+    ) -> Result<(), Error> {
         let Some(reach) = &self.reach else {
             return Ok(());
         };
@@ -295,9 +305,30 @@ impl Shared {
             return Ok(());
         }
         reach
-            .ensure(child, &self.child_names[child], action_info)
+            .ensure(child, &self.child_names[child], action_info, survey)
             .await
             .map(|_| ())
+    }
+
+    /// The survey of a placed action's candidates (`Reach::survey`), or None
+    /// without `reach` or where its inputs cannot be read (the presence rule
+    /// then refuses it on its child, naming why).
+    async fn survey(&self, placement: &Placement) -> Option<Survey> {
+        let reach = self.reach.as_ref()?;
+        match reach
+            .survey(&placement.candidates, &placement.action_info)
+            .await
+        {
+            Ok(survey) => Some(survey),
+            Err(error) => {
+                warn!(
+                    ?error,
+                    digest = %placement.action_info.digest(),
+                    "platform_router could not survey a placed action's inputs"
+                );
+                None
+            }
+        }
     }
 
     fn placer(&self) -> Result<&Placer, Error> {
@@ -315,7 +346,8 @@ impl Shared {
 
     /// The placer's choice for `attempt` of the action among its candidates
     /// (`tried` the children of its earlier attempts, `why` how the last one
-    /// ended); its refusal is `FailedPrecondition` with its words.
+    /// ended, `survey` what each candidate lacks of its inputs and the program
+    /// it runs); its refusal is `FailedPrecondition` with its words.
     async fn place(
         &self,
         placement: &Placement,
@@ -323,9 +355,29 @@ impl Shared {
         attempt: u32,
         tried: &[usize],
         why: Option<&str>,
+        survey: Option<&Survey>,
     ) -> Result<usize, Error> {
         let info = &placement.action_info;
         let properties: BTreeMap<_, _> = info.platform_properties.iter().collect();
+        let absent: BTreeMap<&str, Value> = survey
+            .map(|survey| {
+                survey
+                    .children
+                    .iter()
+                    .map(|(child, lacking)| {
+                        (
+                            self.child_names[*child].as_str(),
+                            json!({
+                                "blobs": lacking.blobs(),
+                                "bytes": lacking.bytes,
+                                "reads_up": lacking.reads_up,
+                                "copy_to_up": lacking.copy_to_up,
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let answer = self
             .placer()?
             .ask(&json!({
@@ -340,6 +392,8 @@ impl Shared {
                 "tried": self.names(tried),
                 "why": why,
                 "headers": placement.headers,
+                "absent": absent,
+                "program": survey.and_then(|survey| survey.program.as_deref()),
             }))
             .await?;
         if let Some(Value::String(name)) = answer.get("scheduler") {
@@ -379,15 +433,20 @@ impl Shared {
     ) -> Result<(u32, usize, Box<dyn ActionStateResult>, OperationId), Error> {
         let max_retries = self.placer()?.max_retries;
         loop {
+            let began = Instant::now();
+            let survey = self.survey(placement).await;
+            let surveyed = began.elapsed();
             let child = self
                 .place(
                     placement,
-                    &placement.client_operation_id,
+                    &placement.placer_id,
                     attempt,
                     tried,
                     why.as_deref(),
+                    survey.as_ref(),
                 )
                 .await?;
+            let placed = began.elapsed();
             self.placed_attempts.fetch_add(1, Ordering::Relaxed);
             if attempt > 0 {
                 self.retried_attempts.fetch_add(1, Ordering::Relaxed);
@@ -397,10 +456,13 @@ impl Shared {
                 child = name,
                 attempt,
                 digest = %placement.action_info.digest(),
+                survey_us = u64::try_from(surveyed.as_micros()).unwrap_or(u64::MAX),
+                placer_us = u64::try_from(placed.saturating_sub(surveyed).as_micros()).unwrap_or(u64::MAX),
                 "platform_router placed action"
             );
             let added = async {
-                self.ensure_reach(child, &placement.action_info).await?;
+                self.ensure_reach(child, &placement.action_info, survey.as_ref())
+                    .await?;
                 let result = self
                     .bounded(
                         child,
@@ -465,7 +527,7 @@ impl Shared {
         let metadata = result.map(|result| &result.execution_metadata);
         let request = json!({
             "op": "done",
-            "operation": placement.client_operation_id.to_string(),
+            "operation": placement.placer_id.to_string(),
             "scheduler": self.child_names[child],
             "attempt": attempt,
             "command_digest": placement.action_info.command_digest.to_string(),
@@ -495,7 +557,7 @@ impl Shared {
         match placer
             .ask(&json!({
                 "op": "check",
-                "operation": placement.client_operation_id.to_string(),
+                "operation": placement.placer_id.to_string(),
                 "scheduler": self.child_names[child],
                 "attempt": attempt,
             }))
@@ -766,7 +828,7 @@ impl PlatformRouterScheduler {
         let name = &shared.child_names[child];
         debug!(child = name, digest = %action_info.digest(), "platform_router routing action");
         shared
-            .ensure_reach(child, &action_info)
+            .ensure_reach(child, &action_info, None)
             .await
             .err_tip(|| format!("In PlatformRouterScheduler::add_action to '{name}'"))?;
         let result = shared
@@ -807,6 +869,7 @@ impl PlatformRouterScheduler {
             .map(Placer::client_headers)
             .unwrap_or_default();
         let mut placement = Placement {
+            placer_id: client_operation_id.clone(),
             client_operation_id,
             action_info,
             candidates,
