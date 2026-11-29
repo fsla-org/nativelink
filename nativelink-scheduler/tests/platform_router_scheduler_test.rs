@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,9 +24,9 @@ mod utils {
 use async_trait::async_trait;
 use futures::{StreamExt, join};
 use nativelink_config::schedulers::{
-    PlatformRoute, PlatformRouteValue, PlatformRouterSpec, SchedulerSpec, SimpleSpec,
+    PlacerSpec, PlatformRoute, PlatformRouteValue, PlatformRouterSpec, SchedulerSpec, SimpleSpec,
 };
-use nativelink_error::{Code, Error};
+use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_scheduler::default_scheduler_factory::{
@@ -35,13 +36,18 @@ use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropert
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
 use nativelink_scheduler::platform_router_scheduler::PlatformRouterScheduler;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::action_messages::{ActionInfo, ActionStage, ActionState, OperationId};
+use nativelink_util::action_messages::{
+    ActionInfo, ActionResult, ActionStage, ActionState, ExecutionMetadata, OperationId,
+};
+use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use utils::scheduler_utils::{TokioWatchActionStateResult, make_base_action_info};
 
@@ -95,6 +101,11 @@ impl RecordingScheduler {
 
     fn filter_count(&self) -> usize {
         self.filters.lock().len()
+    }
+
+    /// The `index`th action this child took moves to `stage`.
+    fn send(&self, index: usize, stage: ActionStage) {
+        self.keep_alive.lock()[index].send_modify(|state| Arc::make_mut(state).stage = stage);
     }
 }
 
@@ -184,6 +195,7 @@ fn route(properties: &[(&str, PlatformRouteValue)], scheduler: &str) -> Platform
             .map(|(name, value)| ((*name).to_string(), value.clone()))
             .collect(),
         scheduler: scheduler.to_string(),
+        place: Vec::new(),
     }
 }
 
@@ -197,6 +209,7 @@ fn spec(routes: Vec<PlatformRoute>, default_scheduler: Option<&str>) -> Platform
         default_scheduler: default_scheduler.map(ToString::to_string),
         max_tracked_operations: 100,
         child_timeout_s: 0,
+        placer: None,
     }
 }
 
@@ -653,5 +666,441 @@ async fn a_silent_child_is_skipped_for_its_properties_and_refuses_its_actions() 
         .await;
     assert!(found.is_empty());
     assert_eq!(gpu.filter_count(), 1);
+    Ok(())
+}
+
+// -- placement ------------------------------------------------------------------------------------------------------
+
+/// A placer on a Unix socket that answers each request by `answer` and keeps
+/// every request it was sent.
+struct FakePlacer {
+    socket: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakePlacer {
+    fn start(answer: impl Fn(&Value, usize) -> Value + Send + Sync + 'static) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let socket = std::env::temp_dir().join(format!(
+            "nl-placer-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        drop(std::fs::remove_file(&socket));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        background_spawn!("placement_test_1", async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let places = {
+                    let mut all = kept.lock();
+                    all.push(request.clone());
+                    all.iter().filter(|r| r["op"] == "place").count()
+                };
+                let mut reply = serde_json::to_vec(&answer(&request, places)).unwrap();
+                reply.push(b'\n');
+                write.write_all(&reply).await.unwrap();
+            }
+        });
+        Self {
+            socket: socket.to_string_lossy().into_owned(),
+            requests,
+        }
+    }
+
+    fn of(&self, op: &str) -> Vec<Value> {
+        self.requests
+            .lock()
+            .iter()
+            .filter(|r| r["op"] == op)
+            .cloned()
+            .collect()
+    }
+}
+
+fn placed_spec(placer: &str, place: &[&str], max_retries: u32) -> PlatformRouterSpec {
+    PlatformRouterSpec {
+        routes: vec![PlatformRoute {
+            platform_properties: HashMap::from([("gpu_arch".to_string(), one("sm_90a"))]),
+            scheduler: String::new(),
+            place: place.iter().map(ToString::to_string).collect(),
+        }],
+        default_scheduler: Some("CLOUD".to_string()),
+        max_tracked_operations: 100,
+        child_timeout_s: 0,
+        placer: Some(PlacerSpec {
+            socket: placer.to_string(),
+            timeout_s: 5,
+            max_retries,
+            check_interval_s: 1,
+        }),
+    }
+}
+
+fn completed(exit_code: i32, error: Option<Error>) -> ActionStage {
+    let at = UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    ActionStage::Completed(ActionResult {
+        exit_code,
+        error,
+        execution_metadata: ExecutionMetadata {
+            worker: "box".to_string(),
+            worker_start_timestamp: at,
+            worker_completed_timestamp: at + std::time::Duration::from_millis(12_500),
+            ..ExecutionMetadata::default()
+        },
+        ..ActionResult::default()
+    })
+}
+
+fn lost() -> ActionStage {
+    completed(
+        -1,
+        Some(make_err!(
+            Code::FailedPrecondition,
+            "The worker running this action was lost"
+        )),
+    )
+}
+
+/// The placer chooses among a placed route's schedulers; the action goes to
+/// its choice with its properties, and the placer is told the candidates, the
+/// step (its command's digest) and its timeout.
+#[nativelink_test]
+async fn a_placed_route_sends_an_action_where_the_placer_chooses() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let nebius = RecordingScheduler::new("NEBIUS", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|_, _| json!({"scheduler": "NEBIUS"}));
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL", "NEBIUS"], 2),
+        &children(&[&modal, &nebius, &cloud]),
+    )?;
+    let result = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    assert_eq!(
+        (
+            modal.added_count(),
+            nebius.added_count(),
+            cloud.added_count()
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(
+        operation_id_of(result.as_ref()).await,
+        OperationId::String("NEBIUS-1".into())
+    );
+    let place = &placer.of("place")[0];
+    assert_eq!(place["candidates"], json!(["MODAL", "NEBIUS"]));
+    assert_eq!(place["attempt"], json!(0));
+    assert_eq!(place["tried"], json!([]));
+    assert_eq!(place["properties"], json!({"gpu_arch": "sm_90a"}));
+    assert!(place["timeout_s"].as_f64().is_some());
+    assert!(
+        place["command_digest"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty())
+    );
+    // An action no placed route takes goes by the routes as before, unasked.
+    router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("OSFamily", "Linux")]),
+        )
+        .await?;
+    assert_eq!(cloud.added_count(), 1);
+    assert_eq!(placer.of("place").len(), 1);
+    Ok(())
+}
+
+/// Nothing takes the action: the placer's refusal, each provider's reason in
+/// its words, fails it with `FailedPrecondition`, and no child is asked.
+#[nativelink_test]
+async fn the_placer_s_refusal_fails_the_action_naming_its_reasons() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer =
+        FakePlacer::start(|_, _| json!({"refused": "modal: its month's budget $30.00 is spent"}));
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let Err(error) = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await
+    else {
+        panic!("a refused action was accepted");
+    };
+    assert_eq!(error.code, Code::FailedPrecondition);
+    assert!(
+        error
+            .message_string()
+            .contains("its month's budget $30.00 is spent"),
+        "{error:?}"
+    );
+    assert_eq!(modal.added_count(), 0);
+    Ok(())
+}
+
+/// A placer that cannot be reached places nothing: `Unavailable`, no child
+/// asked (no box is started or charged without its word).
+#[nativelink_test]
+async fn an_unreachable_placer_places_nothing() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let router = PlatformRouterScheduler::new(
+        &placed_spec("/nonexistent/placer.sock", &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let Err(error) = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await
+    else {
+        panic!("an action was placed with no placer");
+    };
+    assert_eq!(error.code, Code::Unavailable);
+    assert_eq!(modal.added_count(), 0);
+    Ok(())
+}
+
+/// An attempt that ends without a result (its worker lost) is placed again,
+/// the placer told what was tried and why; the client sees the retry's result
+/// under the operation id it already holds, and the placer hears both ends.
+#[nativelink_test]
+async fn a_lost_attempt_is_placed_again_and_the_client_keeps_its_operation() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let nebius = RecordingScheduler::new("NEBIUS", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|request, places| {
+        if request["op"] == "place" {
+            json!({"scheduler": if places == 1 { "MODAL" } else { "NEBIUS" }})
+        } else {
+            json!({})
+        }
+    });
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL", "NEBIUS"], 2),
+        &children(&[&modal, &nebius, &cloud]),
+    )?;
+    let mut result = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    let first = operation_id_of(result.as_ref()).await;
+    modal.send(0, lost());
+    let next = background_spawn!("placement_test_2", async move {
+        let state = result.changed().await;
+        (result, state)
+    });
+    while nebius.added_count() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    nebius.send(0, completed(0, None));
+    let (result, state) = next.await.unwrap();
+    let (state, _) = state?;
+    assert!(
+        matches!(&state.stage, ActionStage::Completed(r) if r.exit_code == 0 && r.error.is_none())
+    );
+    assert_eq!(state.client_operation_id, first);
+    assert_eq!(operation_id_of(result.as_ref()).await, first);
+    let places = placer.of("place");
+    assert_eq!(places.len(), 2);
+    assert_eq!(places[1]["attempt"], json!(1));
+    assert_eq!(places[1]["tried"], json!(["MODAL"]));
+    assert!(places[1]["why"].as_str().unwrap().contains("was lost"));
+    let done = placer.of("done");
+    assert_eq!(done.len(), 2);
+    assert_eq!(
+        (
+            &done[0]["scheduler"],
+            &done[0]["outcome"],
+            &done[0]["retried"]
+        ),
+        (&json!("MODAL"), &json!("fault"), &json!(true))
+    );
+    assert_eq!(
+        (
+            &done[1]["scheduler"],
+            &done[1]["outcome"],
+            &done[1]["exit_code"]
+        ),
+        (&json!("NEBIUS"), &json!("result"), &json!(0))
+    );
+    assert_eq!(done[1]["duration_s"], json!(12.5));
+    // A lookup of the operation (WaitExecution) finds the retry, not the lost
+    // attempt.
+    let filters_before = nebius.filter_count();
+    let mut found = router
+        .filter_operations(OperationFilter {
+            client_operation_id: Some(first.clone()),
+            ..Default::default()
+        })
+        .await?;
+    let looked_up = found.next().await.expect("the operation is found");
+    assert_eq!(nebius.filter_count(), filters_before + 1);
+    assert_eq!(operation_id_of(looked_up.as_ref()).await, first);
+    Ok(())
+}
+
+/// The retries of one action are capped (`max_retries`): past them the last
+/// fault is the action's end, and nothing is placed again.
+#[nativelink_test]
+async fn retries_stop_at_the_cap() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|request, _| {
+        if request["op"] == "place" {
+            json!({"scheduler": "MODAL"})
+        } else {
+            json!({})
+        }
+    });
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let mut result = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    let watch = background_spawn!("placement_test_3", async move { result.changed().await });
+    for attempt in 0..3 {
+        while modal.added_count() <= attempt {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        modal.send(attempt, lost());
+    }
+    let (state, _) = watch.await.unwrap()?;
+    assert!(matches!(&state.stage, ActionStage::Completed(r) if r.error.is_some()));
+    assert_eq!(placer.of("place").len(), 3);
+    assert_eq!(modal.added_count(), 3);
+    let done = placer.of("done");
+    assert_eq!(
+        done.iter()
+            .map(|d| d["retried"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(true), json!(true), json!(false)]
+    );
+    Ok(())
+}
+
+/// A non-zero exit is a result and a timeout is the command's own: neither is
+/// retried.
+#[nativelink_test]
+async fn a_failing_exit_and_a_timeout_are_results_never_retried() -> Result<(), Error> {
+    for (stage, outcome) in [
+        (completed(1, None), "result"),
+        (
+            completed(-1, Some(make_err!(Code::DeadlineExceeded, "timed out"))),
+            "timeout",
+        ),
+    ] {
+        let modal = RecordingScheduler::new("MODAL", &[]);
+        let cloud = RecordingScheduler::new("CLOUD", &[]);
+        let placer = FakePlacer::start(|request, _| {
+            if request["op"] == "place" {
+                json!({"scheduler": "MODAL"})
+            } else {
+                json!({})
+            }
+        });
+        let router = PlatformRouterScheduler::new(
+            &placed_spec(&placer.socket, &["MODAL"], 2),
+            &children(&[&modal, &cloud]),
+        )?;
+        let mut result = router
+            .add_action(
+                OperationId::default(),
+                action_with(&[("gpu_arch", "sm_90a")]),
+            )
+            .await?;
+        modal.send(0, stage);
+        let (state, _) = result.changed().await?;
+        assert!(matches!(state.stage, ActionStage::Completed(_)));
+        assert_eq!(placer.of("place").len(), 1);
+        let done = placer.of("done");
+        assert_eq!(
+            (&done[0]["outcome"], &done[0]["retried"]),
+            (&json!(outcome), &json!(false))
+        );
+    }
+    Ok(())
+}
+
+/// While an attempt waits for a worker the router asks the placer; its word
+/// that the workers will not come (a box that failed to start) places the
+/// action again.
+#[nativelink_test]
+async fn a_queued_attempt_the_placer_faults_is_placed_again() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let nebius = RecordingScheduler::new("NEBIUS", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|request, places| match request["op"].as_str() {
+        Some("place") => json!({"scheduler": if places == 1 { "NEBIUS" } else { "MODAL" }}),
+        Some("check") if request["scheduler"] == "NEBIUS" => {
+            json!({"fault": "nebius: its start failed (exit 3)"})
+        }
+        _ => json!({}),
+    });
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL", "NEBIUS"], 2),
+        &children(&[&modal, &nebius, &cloud]),
+    )?;
+    let mut result = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    let watch = background_spawn!("placement_test_4", async move { result.changed().await });
+    while modal.added_count() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    modal.send(0, completed(0, None));
+    let (state, _) = watch.await.unwrap()?;
+    assert!(matches!(&state.stage, ActionStage::Completed(r) if r.error.is_none()));
+    let places = placer.of("place");
+    assert_eq!(places[1]["tried"], json!(["NEBIUS"]));
+    assert!(
+        places[1]["why"]
+            .as_str()
+            .unwrap()
+            .contains("its start failed")
+    );
+    Ok(())
+}
+
+/// A placed route needs the placer, and names `place` or `scheduler`, never
+/// both.
+#[nativelink_test]
+async fn a_placed_route_is_refused_without_a_placer_or_beside_a_scheduler() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let mut no_placer = placed_spec("/x.sock", &["MODAL"], 2);
+    no_placer.placer = None;
+    let error = PlatformRouterScheduler::new(&no_placer, &children(&[&modal, &cloud])).unwrap_err();
+    assert!(error.message_string().contains("no `placer`"), "{error:?}");
+    let mut both = placed_spec("/x.sock", &["MODAL"], 2);
+    both.routes[0].scheduler = "CLOUD".to_string();
+    let error = PlatformRouterScheduler::new(&both, &children(&[&modal, &cloud])).unwrap_err();
+    assert!(error.message_string().contains("never both"), "{error:?}");
     Ok(())
 }

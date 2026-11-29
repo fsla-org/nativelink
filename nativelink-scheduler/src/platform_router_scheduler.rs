@@ -20,27 +20,43 @@ use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use lru::LruCache;
-use nativelink_config::schedulers::{PlatformRouteValue, PlatformRouterSpec};
+use nativelink_config::schedulers::{PlacerSpec, PlatformRouteValue, PlatformRouterSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
-use nativelink_util::action_messages::{ActionInfo, OperationId};
+use nativelink_util::action_messages::{
+    ActionInfo, ActionResult, ActionStage, ActionState, OperationId,
+};
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
+use nativelink_util::origin_event::OriginMetadata;
 use parking_lot::Mutex;
-use tracing::{debug, warn};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing::{debug, info, warn};
 
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 
-/// One route: the properties it requires and the child it sends to.
+/// Where a route sends an action: one child, or the placer's choice among
+/// several.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    One(usize),
+    Place(Vec<usize>),
+}
+
+/// One route: the properties it requires and where it sends an action.
 #[derive(Debug)]
 struct Route {
     platform_properties: Vec<(String, PlatformRouteValue)>,
-    child: usize,
+    target: Target,
 }
 
 impl Route {
@@ -56,20 +72,149 @@ impl Route {
     }
 }
 
-/// Sends each action to the first child scheduler whose route matches the
-/// action's platform properties (else the default child), and each lookup of
-/// an operation to the child that took it.
+/// The placer's client (`PlacerSpec`): one JSON line out, one back, per
+/// connection to its Unix socket.
+#[derive(Debug)]
+struct Placer {
+    socket: PathBuf,
+    timeout: Duration,
+    max_retries: u32,
+    check_interval: Duration,
+}
+
+impl Placer {
+    fn new(spec: &PlacerSpec) -> Self {
+        Self {
+            socket: PathBuf::from(&spec.socket),
+            timeout: Duration::from_secs(spec.timeout_s.max(1)),
+            max_retries: spec.max_retries,
+            check_interval: Duration::from_secs(spec.check_interval_s.max(1)),
+        }
+    }
+
+    /// One request and its answer, bounded by `timeout`: past it, or when
+    /// the placer cannot be reached or answers no JSON object, `Unavailable`.
+    async fn ask(&self, request: &Value) -> Result<serde_json::Map<String, Value>, Error> {
+        let exchange = async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|err| Error::from_std_err(Code::Unavailable, &err))?;
+            let mut line = serde_json::to_vec(request)
+                .map_err(|err| Error::from_std_err(Code::Internal, &err))?;
+            line.push(b'\n');
+            stream
+                .write_all(&line)
+                .await
+                .map_err(|err| Error::from_std_err(Code::Unavailable, &err))?;
+            let mut answer = String::new();
+            BufReader::new(stream)
+                .read_line(&mut answer)
+                .await
+                .map_err(|err| Error::from_std_err(Code::Unavailable, &err))?;
+            match serde_json::from_str::<Value>(&answer) {
+                Ok(Value::Object(object)) => Ok(object),
+                _ => Err(make_err!(
+                    Code::Unavailable,
+                    "the placer answered no JSON object: {answer:?}"
+                )),
+            }
+        };
+        match tokio::time::timeout(self.timeout, exchange).await {
+            Ok(answer) => answer.map_err(|err| {
+                err.append(format!(
+                    "platform_router's placer at {}",
+                    self.socket.display()
+                ))
+            }),
+            Err(_) => Err(make_err!(
+                Code::Unavailable,
+                "platform_router's placer at {} did not answer within {} s",
+                self.socket.display(),
+                self.timeout.as_secs()
+            )),
+        }
+    }
+}
+
+/// How an attempt of a placed action ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The command ran and has a result, whatever its exit code.
+    Result,
+    /// A result from the action cache.
+    Cached,
+    /// The command ran past its timeout: its result, never retried.
+    Timeout,
+    /// No result: a lost worker, no worker, a store fault, or the placer's
+    /// word that the scheduler's workers will not come.
+    Fault,
+}
+
+impl Outcome {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Result => "result",
+            Self::Cached => "cached",
+            Self::Timeout => "timeout",
+            Self::Fault => "fault",
+        }
+    }
+
+    fn of(stage: &ActionStage) -> Option<Self> {
+        match stage {
+            ActionStage::Completed(result) => Some(match &result.error {
+                None => Self::Result,
+                Some(error) if error.code == Code::DeadlineExceeded => Self::Timeout,
+                Some(_) => Self::Fault,
+            }),
+            ActionStage::CompletedFromCache(_) => Some(Self::Cached),
+            _ => None,
+        }
+    }
+}
+
+/// Seconds between two of a result's timestamps, where both are set.
+fn seconds_between(start: SystemTime, end: SystemTime) -> Option<f64> {
+    if start == UNIX_EPOCH || end == UNIX_EPOCH {
+        return None;
+    }
+    end.duration_since(start).ok().map(|d| d.as_secs_f64())
+}
+
+/// Where a placed action is now: its attempt, the child running it and the
+/// child's own name for it.
+#[derive(Debug)]
+struct PlacementState {
+    attempt: u32,
+    child: usize,
+    child_operation_id: OperationId,
+    tried: Vec<usize>,
+    /// The attempts whose end the placer has heard.
+    reported: HashSet<u32>,
+}
+
+/// A placed action: what it is, its candidates, and where it is now.
+#[derive(Debug)]
+struct Placement {
+    /// The operation's id as the client knows it: its first attempt's.
+    client_operation_id: OperationId,
+    action_info: Arc<ActionInfo>,
+    candidates: Vec<usize>,
+    state: async_lock::Mutex<PlacementState>,
+}
+
+/// What the router and the action state results it hands out share.
 #[derive(MetricsComponent)]
-pub struct PlatformRouterScheduler {
-    routes: Vec<Route>,
-    default_child: Option<usize>,
+struct Shared {
     child_names: Vec<String>,
     children: Vec<Arc<dyn KnownPlatformPropertyProvider>>,
     /// How long a child may take to answer (`child_timeout_s`); None: no limit.
     child_timeout: Option<Duration>,
+    placer: Option<Placer>,
     /// The child each recently added operation went to, by client operation id.
     operations: Mutex<LruCache<OperationId, usize>>,
-    known_properties: Mutex<HashMap<String, Vec<String>>>,
+    /// Each recently placed operation, by the id the client knows.
+    placements: Mutex<LruCache<OperationId, Arc<Placement>>>,
     #[metric(help = "Actions sent to a child scheduler by a route or the default.")]
     routed_actions: AtomicU64,
     #[metric(help = "Actions refused because no route matched and no default is set.")]
@@ -80,6 +225,260 @@ pub struct PlatformRouterScheduler {
     probed_lookups: AtomicU64,
     #[metric(help = "Child calls abandoned past child_timeout_s.")]
     child_timeouts: AtomicU64,
+    #[metric(help = "Actions the placer placed (each attempt counts).")]
+    placed_attempts: AtomicU64,
+    #[metric(help = "Actions the placer refused.")]
+    refused_placements: AtomicU64,
+    #[metric(help = "Attempts placed again after one ended without a result.")]
+    retried_attempts: AtomicU64,
+}
+
+impl Shared {
+    /// `call`, a call to child `child`, bounded by `child_timeout`: past it an
+    /// `Unavailable` error naming the child and what it was asked.
+    async fn bounded<T>(
+        &self,
+        child: usize,
+        what: &str,
+        call: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let Some(limit) = self.child_timeout else {
+            return call.await;
+        };
+        if let Ok(answer) = tokio::time::timeout(limit, call).await {
+            return answer;
+        }
+        self.child_timeouts.fetch_add(1, Ordering::Relaxed);
+        Err(make_err!(
+            Code::Unavailable,
+            "platform_router child '{}' did not answer {what} within {} s (child_timeout_s)",
+            self.child_names[child],
+            limit.as_secs()
+        ))
+    }
+
+    fn placer(&self) -> Result<&Placer, Error> {
+        self.placer
+            .as_ref()
+            .ok_or_else(|| make_input_err!("platform_router has a placed route and no placer"))
+    }
+
+    fn names(&self, children: &[usize]) -> Vec<String> {
+        children
+            .iter()
+            .map(|child| self.child_names[*child].clone())
+            .collect()
+    }
+
+    /// The placer's choice for `attempt` of the action among its candidates
+    /// (`tried` the children of its earlier attempts, `why` how the last one
+    /// ended); its refusal is `FailedPrecondition` with its words.
+    async fn place(
+        &self,
+        placement: &Placement,
+        operation: &OperationId,
+        attempt: u32,
+        tried: &[usize],
+        why: Option<&str>,
+    ) -> Result<usize, Error> {
+        let info = &placement.action_info;
+        let properties: BTreeMap<_, _> = info.platform_properties.iter().collect();
+        let answer = self
+            .placer()?
+            .ask(&json!({
+                "op": "place",
+                "operation": operation.to_string(),
+                "action_digest": info.digest().to_string(),
+                "command_digest": info.command_digest.to_string(),
+                "properties": properties,
+                "timeout_s": info.timeout.as_secs_f64(),
+                "candidates": self.names(&placement.candidates),
+                "attempt": attempt,
+                "tried": self.names(tried),
+                "why": why,
+            }))
+            .await?;
+        if let Some(Value::String(name)) = answer.get("scheduler") {
+            let chosen = placement
+                .candidates
+                .iter()
+                .copied()
+                .find(|child| &self.child_names[*child] == name);
+            return chosen.ok_or_else(|| {
+                make_err!(
+                    Code::Internal,
+                    "the placer chose '{name}', which is not one of the route's schedulers {:?}",
+                    self.names(&placement.candidates)
+                )
+            });
+        }
+        self.refused_placements.fetch_add(1, Ordering::Relaxed);
+        let why = answer
+            .get("refused")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("the placer answered {answer:?}"), str::to_string);
+        Err(make_err!(
+            Code::FailedPrecondition,
+            "No provider takes this action (attempt {attempt}): {why}"
+        ))
+    }
+
+    /// Places `attempt` of the action and adds it to the child chosen, placing
+    /// again while the child refuses it and retries are left. The child, its
+    /// result and its own name for the operation.
+    async fn dispatch(
+        &self,
+        placement: &Placement,
+        mut attempt: u32,
+        tried: &mut Vec<usize>,
+        mut why: Option<String>,
+    ) -> Result<(u32, usize, Box<dyn ActionStateResult>, OperationId), Error> {
+        let max_retries = self.placer()?.max_retries;
+        loop {
+            let child = self
+                .place(
+                    placement,
+                    &placement.client_operation_id,
+                    attempt,
+                    tried,
+                    why.as_deref(),
+                )
+                .await?;
+            self.placed_attempts.fetch_add(1, Ordering::Relaxed);
+            if attempt > 0 {
+                self.retried_attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            let name = &self.child_names[child];
+            info!(
+                child = name,
+                attempt,
+                digest = %placement.action_info.digest(),
+                "platform_router placed action"
+            );
+            let added = async {
+                let result = self
+                    .bounded(
+                        child,
+                        "an action",
+                        self.children[child].add_action(
+                            placement.client_operation_id.clone(),
+                            placement.action_info.clone(),
+                        ),
+                    )
+                    .await?;
+                let (state, _) = result.as_state().await?;
+                Ok::<_, Error>((result, state.client_operation_id.clone()))
+            }
+            .await;
+            match added {
+                Ok((result, child_operation_id)) => {
+                    self.routed_actions.fetch_add(1, Ordering::Relaxed);
+                    return Ok((attempt, child, result, child_operation_id));
+                }
+                Err(error) => {
+                    let error = error.append(format!(
+                        "In PlatformRouterScheduler::add_action to '{name}'"
+                    ));
+                    let retry = attempt < max_retries;
+                    self.report(
+                        placement,
+                        child,
+                        attempt,
+                        Outcome::Fault,
+                        None,
+                        Some(&error.message_string()),
+                        retry,
+                    )
+                    .await;
+                    if !retry {
+                        return Err(error);
+                    }
+                    tried.push(child);
+                    why = Some(error.message_string());
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// The placer told how an attempt ended (best effort: an unreachable
+    /// placer is logged, never the action's failure).
+    #[allow(clippy::too_many_arguments)]
+    async fn report(
+        &self,
+        placement: &Placement,
+        child: usize,
+        attempt: u32,
+        outcome: Outcome,
+        result: Option<&ActionResult>,
+        error: Option<&str>,
+        retried: bool,
+    ) {
+        let Ok(placer) = self.placer() else {
+            return;
+        };
+        let metadata = result.map(|result| &result.execution_metadata);
+        let request = json!({
+            "op": "done",
+            "operation": placement.client_operation_id.to_string(),
+            "scheduler": self.child_names[child],
+            "attempt": attempt,
+            "command_digest": placement.action_info.command_digest.to_string(),
+            "outcome": outcome.name(),
+            "exit_code": result.map(|result| result.exit_code),
+            "error": error.map(str::to_string).or_else(|| {
+                result.and_then(|result| result.error.as_ref().map(Error::message_string))
+            }),
+            "duration_s": metadata.and_then(|m| {
+                seconds_between(m.worker_start_timestamp, m.worker_completed_timestamp)
+            }),
+            "worker": metadata.map(|m| m.worker.clone()),
+            "retried": retried,
+        });
+        if let Err(error) = placer.ask(&request).await {
+            warn!(
+                ?error,
+                "platform_router could not tell the placer how an attempt ended"
+            );
+        }
+    }
+
+    /// The placer's word on an attempt waiting in its child's queue: a fault
+    /// (its workers will not come), or None.
+    async fn check(&self, placement: &Placement, child: usize, attempt: u32) -> Option<String> {
+        let placer = self.placer().ok()?;
+        match placer
+            .ask(&json!({
+                "op": "check",
+                "operation": placement.client_operation_id.to_string(),
+                "scheduler": self.child_names[child],
+                "attempt": attempt,
+            }))
+            .await
+        {
+            Ok(answer) => answer
+                .get("fault")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            Err(error) => {
+                debug!(?error, "platform_router could not check a queued placement");
+                None
+            }
+        }
+    }
+}
+
+/// Sends each action to the first child scheduler whose route matches the
+/// action's platform properties (else the default child) -- a placed route's
+/// to the child its placer chooses -- and each lookup of an operation to the
+/// child that holds it.
+#[derive(MetricsComponent)]
+pub struct PlatformRouterScheduler {
+    routes: Vec<Route>,
+    default_child: Option<usize>,
+    known_properties: Mutex<HashMap<String, Vec<String>>>,
+    #[metric(group = "platform_router")]
+    shared: Arc<Shared>,
 }
 
 impl core::fmt::Debug for PlatformRouterScheduler {
@@ -87,8 +486,9 @@ impl core::fmt::Debug for PlatformRouterScheduler {
         f.debug_struct("PlatformRouterScheduler")
             .field("routes", &self.routes)
             .field("default_child", &self.default_child)
-            .field("child_names", &self.child_names)
-            .field("child_timeout", &self.child_timeout)
+            .field("child_names", &self.shared.child_names)
+            .field("child_timeout", &self.shared.child_timeout)
+            .field("placer", &self.shared.placer)
             .finish_non_exhaustive()
     }
 }
@@ -116,7 +516,33 @@ impl PlatformRouterScheduler {
         };
         let mut routes = Vec::with_capacity(spec.routes.len());
         for (index, route) in spec.routes.iter().enumerate() {
-            let child = child_index(&route.scheduler, &format!("route {index}"))?;
+            let what = format!("route {index}");
+            let target = match (route.scheduler.is_empty(), route.place.is_empty()) {
+                (false, true) => Target::One(child_index(&route.scheduler, &what)?),
+                (true, false) => {
+                    if spec.placer.is_none() {
+                        return Err(make_input_err!(
+                            "platform_router {what} places its actions (`place`) and the router has no `placer`"
+                        ));
+                    }
+                    let mut place = Vec::with_capacity(route.place.len());
+                    for name in &route.place {
+                        let child = child_index(name, &what)?;
+                        if place.contains(&child) {
+                            return Err(make_input_err!(
+                                "platform_router {what} names scheduler '{name}' twice in `place`"
+                            ));
+                        }
+                        place.push(child);
+                    }
+                    Target::Place(place)
+                }
+                _ => {
+                    return Err(make_input_err!(
+                        "platform_router {what} names one `scheduler` or a `place` list, never both nor neither"
+                    ));
+                }
+            };
             // Sorted so the Debug output and the error messages are stable.
             let platform_properties: BTreeMap<_, _> = route
                 .platform_properties
@@ -125,7 +551,7 @@ impl PlatformRouterScheduler {
                 .collect();
             routes.push(Route {
                 platform_properties: platform_properties.into_iter().collect(),
-                child,
+                target,
             });
         }
         let default_child = spec
@@ -143,53 +569,38 @@ impl PlatformRouterScheduler {
         Ok(Self {
             routes,
             default_child,
-            child_names,
-            children,
-            child_timeout: (spec.child_timeout_s != 0)
-                .then(|| Duration::from_secs(spec.child_timeout_s)),
-            operations: Mutex::new(LruCache::new(capacity)),
             known_properties: Mutex::new(HashMap::new()),
-            routed_actions: AtomicU64::new(0),
-            unrouted_actions: AtomicU64::new(0),
-            probed_lookups: AtomicU64::new(0),
-            child_timeouts: AtomicU64::new(0),
+            shared: Arc::new(Shared {
+                child_names,
+                children,
+                child_timeout: (spec.child_timeout_s != 0)
+                    .then(|| Duration::from_secs(spec.child_timeout_s)),
+                placer: spec.placer.as_ref().map(Placer::new),
+                operations: Mutex::new(LruCache::new(capacity)),
+                placements: Mutex::new(LruCache::new(capacity)),
+                routed_actions: AtomicU64::new(0),
+                unrouted_actions: AtomicU64::new(0),
+                probed_lookups: AtomicU64::new(0),
+                child_timeouts: AtomicU64::new(0),
+                placed_attempts: AtomicU64::new(0),
+                refused_placements: AtomicU64::new(0),
+                retried_attempts: AtomicU64::new(0),
+            }),
         })
     }
 
-    /// `call`, a call to child `child`, bounded by `child_timeout`: past it an
-    /// `Unavailable` error naming the child and what it was asked.
-    async fn bounded<T>(
-        &self,
-        child: usize,
-        what: &str,
-        call: impl Future<Output = Result<T, Error>>,
-    ) -> Result<T, Error> {
-        let Some(limit) = self.child_timeout else {
-            return call.await;
-        };
-        if let Ok(answer) = tokio::time::timeout(limit, call).await {
-            return answer;
-        }
-        self.child_timeouts.fetch_add(1, Ordering::Relaxed);
-        Err(make_err!(
-            Code::Unavailable,
-            "platform_router child '{}' did not answer {what} within {} s (child_timeout_s)",
-            self.child_names[child],
-            limit.as_secs()
-        ))
-    }
-
-    /// The child an action with these platform properties goes to.
-    fn route(&self, platform_properties: &HashMap<String, String>) -> Result<usize, Error> {
+    /// Where an action with these platform properties goes.
+    fn route(&self, platform_properties: &HashMap<String, String>) -> Result<Target, Error> {
         if let Some(route) = self
             .routes
             .iter()
             .find(|route| route.matches(platform_properties))
         {
-            return Ok(route.child);
+            return Ok(route.target.clone());
         }
-        self.default_child.ok_or_else(|| {
-            self.unrouted_actions
+        self.default_child.map(Target::One).ok_or_else(|| {
+            self.shared
+                .unrouted_actions
                 .fetch_add(1, Ordering::Relaxed);
             let sorted: BTreeMap<_, _> = platform_properties.iter().collect();
             make_err!(
@@ -197,16 +608,24 @@ impl PlatformRouterScheduler {
                 "No platform_router route matches the action's platform properties {sorted:?} and no default_scheduler is set; routes: {:?}",
                 self.routes
                     .iter()
-                    .map(|route| (&route.platform_properties, &self.child_names[route.child]))
+                    .map(|route| (&route.platform_properties, self.target_names(&route.target)))
                     .collect::<Vec<_>>()
             )
         })
+    }
+
+    fn target_names(&self, target: &Target) -> Vec<String> {
+        match target {
+            Target::One(child) => vec![self.shared.child_names[*child].clone()],
+            Target::Place(children) => self.shared.names(children),
+        }
     }
 
     async fn inner_get_known_properties(&self, instance_name: &str) -> Result<Vec<String>, Error> {
         if let Some(known) = self.known_properties.lock().get(instance_name) {
             return Ok(known.clone());
         }
+        let shared = &self.shared;
         // Every child's properties, and the ones the routes match on: an
         // action may carry any of them.
         let mut known: HashSet<String> = self
@@ -221,8 +640,8 @@ impl PlatformRouterScheduler {
             .collect();
         let mut first_error = None;
         let mut answered = 0;
-        for (index, (name, child)) in self.child_names.iter().zip(&self.children).enumerate() {
-            match self
+        for (index, (name, child)) in shared.child_names.iter().zip(&shared.children).enumerate() {
+            match shared
                 .bounded(
                     index,
                     "its platform properties",
@@ -266,52 +685,146 @@ impl PlatformRouterScheduler {
         client_operation_id: OperationId,
         action_info: Arc<ActionInfo>,
     ) -> Result<Box<dyn ActionStateResult>, Error> {
-        let child = self.route(&action_info.platform_properties)?;
-        let name = &self.child_names[child];
+        let shared = &self.shared;
+        let child = match self.route(&action_info.platform_properties)? {
+            Target::One(child) => child,
+            Target::Place(candidates) => {
+                return self
+                    .add_placed(client_operation_id, action_info, candidates)
+                    .await;
+            }
+        };
+        let name = &shared.child_names[child];
         debug!(child = name, digest = %action_info.digest(), "platform_router routing action");
-        let result = self
+        let result = shared
             .bounded(
                 child,
                 "an action",
-                self.children[child].add_action(client_operation_id, action_info),
+                shared.children[child].add_action(client_operation_id, action_info),
             )
             .await
             .err_tip(|| format!("In PlatformRouterScheduler::add_action to '{name}'"))?;
-        self.routed_actions.fetch_add(1, Ordering::Relaxed);
+        shared.routed_actions.fetch_add(1, Ordering::Relaxed);
         // The child names the operation (a grpc child takes the upstream's
         // name), so its own state says which id later lookups will carry.
         let (state, _) = result
             .as_state()
             .await
             .err_tip(|| format!("In PlatformRouterScheduler::add_action reading '{name}' state"))?;
-        self.operations
+        shared
+            .operations
             .lock()
             .put(state.client_operation_id.clone(), child);
         Ok(result)
+    }
+
+    /// An action of a placed route: placed by the placer, added to the child
+    /// chosen, and watched (`PlacedActionStateResult`) so an attempt that ends
+    /// without a result is placed again and the placer hears each end.
+    async fn add_placed(
+        &self,
+        client_operation_id: OperationId,
+        action_info: Arc<ActionInfo>,
+        candidates: Vec<usize>,
+    ) -> Result<Box<dyn ActionStateResult>, Error> {
+        let shared = &self.shared;
+        let mut placement = Placement {
+            client_operation_id,
+            action_info,
+            candidates,
+            state: async_lock::Mutex::new(PlacementState {
+                attempt: 0,
+                child: 0,
+                child_operation_id: OperationId::String(String::new()),
+                tried: Vec::new(),
+                reported: HashSet::new(),
+            }),
+        };
+        let mut tried = Vec::new();
+        let (attempt, child, result, child_operation_id) =
+            shared.dispatch(&placement, 0, &mut tried, None).await?;
+        {
+            let state = placement.state.get_mut();
+            state.attempt = attempt;
+            state.child = child;
+            state.child_operation_id = child_operation_id.clone();
+            state.tried = tried;
+        }
+        // A simple child keeps the client's id; one that names its own
+        // gives the id the client knows from here on.
+        placement.client_operation_id = child_operation_id.clone();
+        let placement = Arc::new(placement);
+        shared
+            .placements
+            .lock()
+            .put(child_operation_id.clone(), placement.clone());
+        shared.operations.lock().put(child_operation_id, child);
+        Ok(Box::new(PlacedActionStateResult {
+            shared: shared.clone(),
+            placement,
+            inner: result,
+            attempt,
+            child,
+            waiting: true,
+        }))
     }
 
     async fn inner_filter_operations(
         &self,
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'_>, Error> {
+        let shared = &self.shared;
         if let Some(client_operation_id) = filter.client_operation_id.clone() {
-            let remembered = self.operations.lock().get(&client_operation_id).copied();
+            let placed = shared.placements.lock().get(&client_operation_id).cloned();
+            if let Some(placement) = placed {
+                // A placed operation is wherever its latest attempt is, under
+                // that child's own name, and watched as at its add.
+                let (attempt, child, child_operation_id) = {
+                    let state = placement.state.lock().await;
+                    (state.attempt, state.child, state.child_operation_id.clone())
+                };
+                let mut found = shared.children[child]
+                    .filter_operations(OperationFilter {
+                        client_operation_id: Some(child_operation_id),
+                        ..filter
+                    })
+                    .await
+                    .err_tip(|| {
+                        format!(
+                            "In PlatformRouterScheduler::filter_operations of '{}'",
+                            shared.child_names[child]
+                        )
+                    })?;
+                let Some(inner) = found.next().await else {
+                    return Ok(stream::empty().boxed());
+                };
+                let watched: Box<dyn ActionStateResult> = Box::new(PlacedActionStateResult {
+                    shared: shared.clone(),
+                    placement,
+                    inner,
+                    attempt,
+                    child,
+                    waiting: true,
+                });
+                return Ok(stream::once(async move { watched }).boxed());
+            }
+            let remembered = shared.operations.lock().get(&client_operation_id).copied();
             if let Some(child) = remembered {
-                return self.children[child]
+                return shared.children[child]
                     .filter_operations(filter)
                     .await
                     .err_tip(|| {
                         format!(
                             "In PlatformRouterScheduler::filter_operations of '{}'",
-                            self.child_names[child]
+                            shared.child_names[child]
                         )
                     });
             }
             // Forgotten (evicted, or added before a restart): the first child
             // that knows the operation answers.
-            self.probed_lookups.fetch_add(1, Ordering::Relaxed);
-            for (child, scheduler) in self.children.iter().enumerate() {
-                let mut found = match self
+            shared.probed_lookups.fetch_add(1, Ordering::Relaxed);
+            for (child, scheduler) in shared.children.iter().enumerate() {
+                let mut found = match shared
                     .bounded(
                         child,
                         "a lookup",
@@ -322,7 +835,7 @@ impl PlatformRouterScheduler {
                     Ok(found) => found,
                     Err(error) => {
                         debug!(
-                            child = self.child_names[child],
+                            child = shared.child_names[child],
                             ?error,
                             "platform_router probe failed"
                         );
@@ -330,7 +843,7 @@ impl PlatformRouterScheduler {
                     }
                 };
                 if let Some(first) = found.next().await {
-                    self.operations.lock().put(client_operation_id, child);
+                    shared.operations.lock().put(client_operation_id, child);
                     return Ok(stream::once(async move { first }).chain(found).boxed());
                 }
             }
@@ -340,7 +853,7 @@ impl PlatformRouterScheduler {
         // supports the filter.
         let mut streams: Vec<BoxStream<'_, Box<dyn ActionStateResult>>> = Vec::new();
         let mut first_error = None;
-        for (name, child) in self.child_names.iter().zip(&self.children) {
+        for (name, child) in shared.child_names.iter().zip(&shared.children) {
             match child.filter_operations(filter.clone()).await {
                 Ok(found) => streams.push(found),
                 Err(error) => {
@@ -359,6 +872,241 @@ impl PlatformRouterScheduler {
             return Err(error.append("In PlatformRouterScheduler::filter_operations"));
         }
         Ok(stream::iter(streams).flatten().boxed())
+    }
+}
+
+/// What a wait on a placed attempt saw.
+enum Event {
+    /// The attempt's next state.
+    State(Arc<ActionState>, Option<Box<OriginMetadata>>),
+    /// The child's stream broke.
+    Broken(Error),
+    /// Time to ask the placer about a waiting attempt.
+    Check,
+}
+
+impl Event {
+    fn of(changed: Result<(Arc<ActionState>, Option<OriginMetadata>), Error>) -> Self {
+        match changed {
+            Ok((state, origin)) => Self::State(state, origin.map(Box::new)),
+            Err(error) => Self::Broken(error),
+        }
+    }
+}
+
+/// A placed action's state as its client sees it: its latest attempt's, under
+/// the id of its first. An attempt that ends without a result -- or that the
+/// placer says will get no worker -- is placed again while retries last; the
+/// placer hears how each attempt ended.
+struct PlacedActionStateResult {
+    shared: Arc<Shared>,
+    placement: Arc<Placement>,
+    inner: Box<dyn ActionStateResult>,
+    /// The attempt and child `inner` is.
+    attempt: u32,
+    child: usize,
+    /// Whether the attempt was last seen waiting for a worker.
+    waiting: bool,
+}
+
+impl PlacedActionStateResult {
+    /// The state with the id the client knows.
+    fn as_client(&self, mut state: Arc<ActionState>) -> Arc<ActionState> {
+        if state.client_operation_id != self.placement.client_operation_id {
+            Arc::make_mut(&mut state).client_operation_id =
+                self.placement.client_operation_id.clone();
+        }
+        state
+    }
+
+    /// The placer told how this attempt ended, once an attempt.
+    async fn report(
+        &self,
+        outcome: Outcome,
+        result: Option<&ActionResult>,
+        error: Option<&str>,
+        retried: bool,
+    ) {
+        let first = self
+            .placement
+            .state
+            .lock()
+            .await
+            .reported
+            .insert(self.attempt);
+        if first {
+            self.shared
+                .report(
+                    &self.placement,
+                    self.child,
+                    self.attempt,
+                    outcome,
+                    result,
+                    error,
+                    retried,
+                )
+                .await;
+        }
+    }
+
+    /// This attempt ended without a result (`why`): the action placed again,
+    /// or -- where another watcher of it already did -- that attempt taken
+    /// up. Err where no retry is left or nothing takes it.
+    async fn retry(&mut self, why: &str) -> Result<(), Error> {
+        let shared = self.shared.clone();
+        let placement = self.placement.clone();
+        let mut state = placement.state.lock().await;
+        if state.attempt == self.attempt {
+            let mut tried = state.tried.clone();
+            tried.push(self.child);
+            let (attempt, child, inner, child_operation_id) = shared
+                .dispatch(
+                    &placement,
+                    self.attempt + 1,
+                    &mut tried,
+                    Some(why.to_string()),
+                )
+                .await?;
+            state.attempt = attempt;
+            state.child = child;
+            state.child_operation_id = child_operation_id;
+            state.tried = tried;
+            shared
+                .operations
+                .lock()
+                .put(placement.client_operation_id.clone(), child);
+            (self.attempt, self.child, self.inner) = (attempt, child, inner);
+        } else {
+            let (attempt, child, child_operation_id) =
+                (state.attempt, state.child, state.child_operation_id.clone());
+            drop(state);
+            let mut found = shared.children[child]
+                .filter_operations(OperationFilter {
+                    client_operation_id: Some(child_operation_id),
+                    ..OperationFilter::default()
+                })
+                .await?;
+            let inner = found.next().await.ok_or_else(|| {
+                make_err!(
+                    Code::NotFound,
+                    "the retry of this action on '{}' is gone",
+                    shared.child_names[child]
+                )
+            })?;
+            (self.attempt, self.child, self.inner) = (attempt, child, inner);
+        }
+        self.waiting = true;
+        Ok(())
+    }
+
+    /// The end of an attempt that has no result and no retry: its state as a
+    /// completed action carrying why.
+    fn failed(&self, why: &str) -> Arc<ActionState> {
+        Arc::new(ActionState {
+            stage: ActionStage::Completed(ActionResult {
+                error: Some(make_err!(
+                    Code::FailedPrecondition,
+                    "This action's attempts ended without a result: {why}"
+                )),
+                ..ActionResult::default()
+            }),
+            last_transition_timestamp: SystemTime::now(),
+            client_operation_id: self.placement.client_operation_id.clone(),
+            action_digest: self.placement.action_info.digest(),
+        })
+    }
+
+    fn retries_left(&self) -> bool {
+        self.shared
+            .placer
+            .as_ref()
+            .is_some_and(|placer| self.attempt < placer.max_retries)
+    }
+}
+
+#[async_trait]
+impl ActionStateResult for PlacedActionStateResult {
+    async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
+        let (state, origin) = self.inner.as_state().await?;
+        Ok((self.as_client(state), origin))
+    }
+
+    async fn changed(&mut self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
+        loop {
+            let check = self
+                .shared
+                .placer
+                .as_ref()
+                .map_or(Duration::from_secs(15), |placer| placer.check_interval);
+            let event = if self.waiting {
+                tokio::select! {
+                    changed = self.inner.changed() => Event::of(changed),
+                    () = tokio::time::sleep(check) => Event::Check,
+                }
+            } else {
+                Event::of(self.inner.changed().await)
+            };
+            match event {
+                Event::Check => {
+                    let Some(fault) = self
+                        .shared
+                        .check(&self.placement, self.child, self.attempt)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let retry = self.retries_left();
+                    self.report(Outcome::Fault, None, Some(&fault), retry).await;
+                    if retry && self.retry(&fault).await.is_ok() {
+                        continue;
+                    }
+                    return Ok((self.failed(&fault), None));
+                }
+                Event::Broken(error) => {
+                    // The child's stream broke: no result, like a lost worker.
+                    let why = error.message_string();
+                    let retry = self.retries_left();
+                    self.report(Outcome::Fault, None, Some(&why), retry).await;
+                    if retry && self.retry(&why).await.is_ok() {
+                        continue;
+                    }
+                    return Err(error.append("In PlacedActionStateResult::changed"));
+                }
+                Event::State(state, origin) => {
+                    self.waiting = matches!(
+                        state.stage,
+                        ActionStage::Unknown | ActionStage::CacheCheck | ActionStage::Queued
+                    );
+                    if let Some(outcome) = Outcome::of(&state.stage) {
+                        let result = match &state.stage {
+                            ActionStage::Completed(result) => Some(result),
+                            _ => None,
+                        };
+                        let retry = outcome == Outcome::Fault && self.retries_left();
+                        self.report(outcome, result, None, retry).await;
+                        if retry {
+                            let why = result
+                                .and_then(|result| result.error.as_ref())
+                                .map_or_else(String::new, Error::message_string);
+                            match self.retry(&why).await {
+                                Ok(()) => continue,
+                                Err(error) => {
+                                    warn!(
+                                        ?error,
+                                        "platform_router could not place an action again"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return Ok((self.as_client(state), origin.map(|origin| *origin)));
+                }
+            }
+        }
+    }
+
+    async fn as_action_info(&self) -> Result<(Arc<ActionInfo>, Option<OriginMetadata>), Error> {
+        self.inner.as_action_info().await
     }
 }
 

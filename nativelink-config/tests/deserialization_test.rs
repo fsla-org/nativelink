@@ -959,3 +959,43 @@ fn platform_router_spec_parses_values_sets_and_default() {
         .is_err()
     );
 }
+
+/// A placed route (`place`) and the router's `placer`: the placer's defaults,
+/// and a route naming neither or both is parsed (the router refuses it).
+#[test]
+fn platform_router_spec_parses_a_placed_route_and_its_placer() {
+    use nativelink_config::cas_server::SchedulerConfig;
+    use nativelink_config::schedulers::SchedulerSpec;
+
+    let config = r#"{
+        name: "ROUTER",
+        platform_router: {
+            routes: [{ match: { gpu_arch: "sm_90a" }, place: ["MODAL_0", "NEBIUS_1"] }],
+            default_scheduler: "CLOUD",
+            placer: { socket: "/run/placer.sock" },
+        },
+    }"#;
+    let parsed: SchedulerConfig = serde_json5::from_str(config).unwrap();
+    let SchedulerSpec::PlatformRouter(spec) = parsed.spec else {
+        panic!("expected a platform_router spec, got {:?}", parsed.spec);
+    };
+    assert_eq!(spec.routes[0].place, vec!["MODAL_0", "NEBIUS_1"]);
+    assert_eq!(spec.routes[0].scheduler, "");
+    let placer = spec.placer.expect("the placer");
+    assert_eq!(placer.socket, "/run/placer.sock");
+    assert_eq!(
+        (
+            placer.timeout_s,
+            placer.max_retries,
+            placer.check_interval_s
+        ),
+        (10, 2, 15)
+    );
+    // A misspelt placer field is refused, not ignored.
+    assert!(
+        serde_json5::from_str::<SchedulerConfig>(
+            r#"{ name: "R", platform_router: { routes: [], placer: { socket: "s", retries: 1 } } }"#,
+        )
+        .is_err()
+    );
+}

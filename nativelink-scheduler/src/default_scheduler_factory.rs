@@ -89,7 +89,11 @@ pub fn referenced_schedulers(spec: &SchedulerSpec) -> Vec<&str> {
         SchedulerSpec::PlatformRouter(spec) => spec
             .routes
             .iter()
-            .map(|route| route.scheduler.as_str())
+            .flat_map(|route| {
+                core::iter::once(route.scheduler.as_str())
+                    .filter(|name| !name.is_empty())
+                    .chain(route.place.iter().map(String::as_str))
+            })
             .chain(spec.default_scheduler.as_deref())
             .collect(),
     }

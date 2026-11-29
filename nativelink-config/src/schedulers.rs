@@ -612,8 +612,89 @@ pub struct PlatformRoute {
     pub platform_properties: HashMap<String, PlatformRouteValue>,
 
     /// The name of the scheduler, in the top-level `schedulers` list, that
-    /// actions matching this route are sent to.
+    /// actions matching this route are sent to. A route names this or
+    /// `place`, never both.
+    #[serde(default)]
     pub scheduler: String,
+
+    /// The schedulers, in the top-level `schedulers` list, among which the
+    /// router's `placer` chooses one for each action this route takes, at
+    /// dispatch (and again on a retry). Their order is the placer's tie
+    /// order. A route names this or `scheduler`, never both; `place` needs
+    /// the router's `placer`.
+    #[serde(default)]
+    pub place: Vec<String>,
+}
+
+const fn default_placer_timeout_s() -> u64 {
+    10
+}
+
+const fn default_placer_max_retries() -> u32 {
+    2
+}
+
+const fn default_placer_check_interval_s() -> u64 {
+    15
+}
+
+/// THE PLACER of a `platform_router`: a process on this host, reached on a
+/// Unix socket, that chooses which of a placed route's schedulers takes an
+/// action (by whatever rule it keeps: cost, budget, health), may refuse it,
+/// and hears how each placed action ended.
+///
+/// Each request is one JSON object on one line, each answer one line:
+/// - `{"op": "place", "operation", "action_digest", "command_digest",
+///   "properties", "timeout_s", "candidates", "attempt", "tried", "why"}`
+///   -> `{"scheduler": "<one of candidates>"}` or `{"refused": "<why>"}`:
+///   a refusal fails the action with `FailedPrecondition` carrying the
+///   placer's words;
+/// - `{"op": "check", "operation", "scheduler", "attempt"}` while the action
+///   waits in its scheduler's queue -> `{}` or `{"fault": "<why>"}`: a fault
+///   (the scheduler's workers will not come) is treated as a lost attempt;
+/// - `{"op": "done", "operation", "scheduler", "attempt", "command_digest",
+///   "outcome", "exit_code", "error", "duration_s", "retried"}` once an
+///   attempt ends -> `{}` (best effort: an unreachable placer is logged).
+///
+/// An attempt is retried on another placement, at most `max_retries` times
+/// an action, when it ends without a result: its scheduler completed it with
+/// an error (a lost worker, no worker, a store fault) or the placer reported
+/// a fault. A result -- whatever its exit code -- and a timeout of the
+/// command are never retried.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct PlacerSpec {
+    /// The placer's Unix socket.
+    #[serde(deserialize_with = "convert_string_with_shellexpand")]
+    pub socket: String,
+
+    /// How long the placer may take to answer one request. Past it a
+    /// placement is refused with `Unavailable`.
+    /// Default: 10.
+    #[serde(
+        default = "default_placer_timeout_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub timeout_s: u64,
+
+    /// How many times one action is placed again after an attempt that
+    /// ended without a result.
+    /// Default: 2.
+    #[serde(
+        default = "default_placer_max_retries",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub max_retries: u32,
+
+    /// How often the router asks the placer, while a placed action is
+    /// queued, whether its scheduler's workers will still come.
+    /// Default: 15.
+    #[serde(
+        default = "default_placer_check_interval_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub check_interval_s: u64,
 }
 
 const fn default_platform_router_max_tracked_operations() -> usize {
@@ -688,6 +769,12 @@ pub struct PlatformRouterSpec {
         deserialize_with = "convert_duration_with_shellexpand"
     )]
     pub child_timeout_s: u64,
+
+    /// The placer that chooses the scheduler of each action a placed route
+    /// (`place`) takes. Required by a placed route.
+    /// Default: unset.
+    #[serde(default)]
+    pub placer: Option<PlacerSpec>,
 }
 
 const fn default_historical_resource_refresh_interval_s() -> u64 {
