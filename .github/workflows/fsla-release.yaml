@@ -1,0 +1,85 @@
+---
+# The fork's release: upstream's `Release / Signed artifacts` workflow cut to
+# its x86_64 Linux job (the same Nix attribute, package layout and smoke
+# test), without signing, SBOM or provenance. Running it on a release tag
+# attaches nativelink-<version>-x86_64-unknown-linux-musl.tar.gz and its
+# .sha256 to that tag's GitHub release.
+name: Fork release / x86_64 Linux
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach the asset to (e.g. v1.9.0-fsla.1)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build x86_64-unknown-linux-musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write # upload the asset to the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Checkout
+        uses: >- # v6.0.2
+          actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Prepare Worker
+        uses: ./.github/actions/prepare-nix
+        with:
+          # The fork has no cache token: read upstream's public cache only.
+          nativelink_attic_token: ""
+          read_only: "true"
+
+      - name: Build static binary
+        run: nix build --fallback -L ".#nativelink-x86_64-linux"
+
+      - name: Package artifact
+        id: package
+        run: |
+          set -euo pipefail
+          ASSET="nativelink-${TAG#v}-x86_64-unknown-linux-musl"
+          STAGE="$(mktemp -d)"
+          install -m 0755 result/bin/nativelink "${STAGE}/nativelink"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+          install -m 0644 README.md "${STAGE}/README.md"
+          tar -C "${STAGE}" -czf "${ASSET}.tar.gz" nativelink LICENSE README.md
+          sha256sum "${ASSET}.tar.gz" | tee "${ASSET}.tar.gz.sha256"
+          echo "asset=${ASSET}" >> "${GITHUB_OUTPUT}"
+
+      - name: Smoke test packaged binary
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.package.outputs.asset }}"
+          CHECK="$(mktemp -d)"
+          tar -C "${CHECK}" -xzf "${ASSET}.tar.gz"
+          file "${CHECK}/nativelink"
+          output="$("${CHECK}/nativelink" 2>&1 || true)"
+          echo "${output}"
+          if ! echo "${output}" | grep -q 'Usage: nativelink'; then
+            echo "::error::Packaged binary did not start."
+            exit 1
+          fi
+
+      - name: Upload asset to release
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.package.outputs.asset }}"
+          gh release upload "${TAG}" "${ASSET}.tar.gz" "${ASSET}.tar.gz.sha256" --clobber --repo "${GITHUB_REPOSITORY}"
