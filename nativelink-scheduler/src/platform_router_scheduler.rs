@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::future::Future;
 use core::hash::BuildHasher;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -63,6 +65,8 @@ pub struct PlatformRouterScheduler {
     default_child: Option<usize>,
     child_names: Vec<String>,
     children: Vec<Arc<dyn KnownPlatformPropertyProvider>>,
+    /// How long a child may take to answer (`child_timeout_s`); None: no limit.
+    child_timeout: Option<Duration>,
     /// The child each recently added operation went to, by client operation id.
     operations: Mutex<LruCache<OperationId, usize>>,
     known_properties: Mutex<HashMap<String, Vec<String>>>,
@@ -74,6 +78,8 @@ pub struct PlatformRouterScheduler {
         help = "Operation lookups that had to ask every child (the operation was not remembered)."
     )]
     probed_lookups: AtomicU64,
+    #[metric(help = "Child calls abandoned past child_timeout_s.")]
+    child_timeouts: AtomicU64,
 }
 
 impl core::fmt::Debug for PlatformRouterScheduler {
@@ -82,6 +88,7 @@ impl core::fmt::Debug for PlatformRouterScheduler {
             .field("routes", &self.routes)
             .field("default_child", &self.default_child)
             .field("child_names", &self.child_names)
+            .field("child_timeout", &self.child_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -138,12 +145,38 @@ impl PlatformRouterScheduler {
             default_child,
             child_names,
             children,
+            child_timeout: (spec.child_timeout_s != 0)
+                .then(|| Duration::from_secs(spec.child_timeout_s)),
             operations: Mutex::new(LruCache::new(capacity)),
             known_properties: Mutex::new(HashMap::new()),
             routed_actions: AtomicU64::new(0),
             unrouted_actions: AtomicU64::new(0),
             probed_lookups: AtomicU64::new(0),
+            child_timeouts: AtomicU64::new(0),
         })
+    }
+
+    /// `call`, a call to child `child`, bounded by `child_timeout`: past it an
+    /// `Unavailable` error naming the child and what it was asked.
+    async fn bounded<T>(
+        &self,
+        child: usize,
+        what: &str,
+        call: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let Some(limit) = self.child_timeout else {
+            return call.await;
+        };
+        if let Ok(answer) = tokio::time::timeout(limit, call).await {
+            return answer;
+        }
+        self.child_timeouts.fetch_add(1, Ordering::Relaxed);
+        Err(make_err!(
+            Code::Unavailable,
+            "platform_router child '{}' did not answer {what} within {} s (child_timeout_s)",
+            self.child_names[child],
+            limit.as_secs()
+        ))
     }
 
     /// The child an action with these platform properties goes to.
@@ -188,8 +221,15 @@ impl PlatformRouterScheduler {
             .collect();
         let mut first_error = None;
         let mut answered = 0;
-        for (name, child) in self.child_names.iter().zip(&self.children) {
-            match child.get_known_properties(instance_name).await {
+        for (index, (name, child)) in self.child_names.iter().zip(&self.children).enumerate() {
+            match self
+                .bounded(
+                    index,
+                    "its platform properties",
+                    child.get_known_properties(instance_name),
+                )
+                .await
+            {
                 Ok(properties) => {
                     answered += 1;
                     known.extend(properties);
@@ -229,8 +269,12 @@ impl PlatformRouterScheduler {
         let child = self.route(&action_info.platform_properties)?;
         let name = &self.child_names[child];
         debug!(child = name, digest = %action_info.digest(), "platform_router routing action");
-        let result = self.children[child]
-            .add_action(client_operation_id, action_info)
+        let result = self
+            .bounded(
+                child,
+                "an action",
+                self.children[child].add_action(client_operation_id, action_info),
+            )
             .await
             .err_tip(|| format!("In PlatformRouterScheduler::add_action to '{name}'"))?;
         self.routed_actions.fetch_add(1, Ordering::Relaxed);
@@ -267,7 +311,14 @@ impl PlatformRouterScheduler {
             // that knows the operation answers.
             self.probed_lookups.fetch_add(1, Ordering::Relaxed);
             for (child, scheduler) in self.children.iter().enumerate() {
-                let mut found = match scheduler.filter_operations(filter.clone()).await {
+                let mut found = match self
+                    .bounded(
+                        child,
+                        "a lookup",
+                        scheduler.filter_operations(filter.clone()),
+                    )
+                    .await
+                {
                     Ok(found) => found,
                     Err(error) => {
                         debug!(

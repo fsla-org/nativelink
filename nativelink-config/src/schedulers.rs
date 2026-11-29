@@ -620,6 +620,10 @@ const fn default_platform_router_max_tracked_operations() -> usize {
     100_000
 }
 
+const fn default_platform_router_child_timeout_s() -> u64 {
+    30
+}
+
 /// A scheduler that sends each action to one of several named schedulers by
 /// the action's platform properties: the first route whose `match` the
 /// action satisfies takes it, else the default scheduler. The platform
@@ -668,6 +672,22 @@ pub struct PlatformRouterSpec {
         deserialize_with = "convert_numeric_with_shellexpand"
     )]
     pub max_tracked_operations: usize,
+
+    /// How long a child may take to list its platform properties, to accept
+    /// an action, or to answer a lookup of an operation it may hold. Past it
+    /// the child is skipped for its properties (the answer is not cached), an
+    /// action routed to it is refused with `Unavailable` (so a client's local
+    /// fallback can run it), and a probe moves on to the next child. A child
+    /// that cannot connect (a grpc upstream that is down) otherwise waits for
+    /// ever: at startup the capabilities service asks for the properties, so
+    /// one unreachable child would keep the server from ever listening.
+    /// Zero means no limit.
+    /// Default: 30.
+    #[serde(
+        default = "default_platform_router_child_timeout_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub child_timeout_s: u64,
 }
 
 const fn default_historical_resource_refresh_interval_s() -> u64 {

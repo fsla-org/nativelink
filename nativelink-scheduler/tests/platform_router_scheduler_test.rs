@@ -139,6 +139,44 @@ impl ClientStateManager for RecordingScheduler {
 
 impl RootMetricsComponent for RecordingScheduler {}
 
+/// A child that never answers: a grpc upstream that cannot connect waits for
+/// a connection for ever.
+#[derive(MetricsComponent, Debug)]
+struct SilentScheduler {
+    #[expect(
+        dead_code,
+        reason = "MetricsComponent derives over a struct of named fields only"
+    )]
+    name: &'static str,
+}
+
+#[async_trait]
+impl KnownPlatformPropertyProvider for SilentScheduler {
+    async fn get_known_properties(&self, _instance_name: &str) -> Result<Vec<String>, Error> {
+        futures::future::pending().await
+    }
+}
+
+#[async_trait]
+impl ClientStateManager for SilentScheduler {
+    async fn add_action(
+        &self,
+        _client_operation_id: OperationId,
+        _action_info: Arc<ActionInfo>,
+    ) -> Result<Box<dyn ActionStateResult>, Error> {
+        futures::future::pending().await
+    }
+
+    async fn filter_operations<'a>(
+        &'a self,
+        _filter: OperationFilter,
+    ) -> Result<ActionStateResultStream<'a>, Error> {
+        futures::future::pending().await
+    }
+}
+
+impl RootMetricsComponent for SilentScheduler {}
+
 fn route(properties: &[(&str, PlatformRouteValue)], scheduler: &str) -> PlatformRoute {
     PlatformRoute {
         platform_properties: properties
@@ -158,6 +196,7 @@ fn spec(routes: Vec<PlatformRoute>, default_scheduler: Option<&str>) -> Platform
         routes,
         default_scheduler: default_scheduler.map(ToString::to_string),
         max_tracked_operations: 100,
+        child_timeout_s: 0,
     }
 }
 
@@ -558,5 +597,61 @@ async fn factory_builds_a_router_over_named_schedulers() -> Result<(), Error> {
         .add_action(OperationId::default(), action_with(&[("gpu", "sm_86")]))
         .await?;
     assert_eq!((gpu.added_count(), cloud.added_count()), (1, 0));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_silent_child_is_skipped_for_its_properties_and_refuses_its_actions() -> Result<(), Error>
+{
+    // The default child (a grpc upstream that is down) never answers; the
+    // route's child does. Past child_timeout_s the router lists the others'
+    // properties, refuses an action for the silent child with Unavailable, and
+    // a probe for a forgotten operation moves past it.
+    let gpu = RecordingScheduler::new("GPU", &["gpu_count"]);
+    let silent: Arc<dyn KnownPlatformPropertyProvider> = Arc::new(SilentScheduler { name: "BB" });
+    let gpu_child: Arc<dyn KnownPlatformPropertyProvider> = gpu.clone();
+    let mut timed = spec(vec![route(&[("gpu", one("sm_86"))], "GPU")], Some("BB"));
+    timed.child_timeout_s = 1;
+    let router = PlatformRouterScheduler::new(
+        &timed,
+        &HashMap::from([("GPU".to_string(), gpu_child), ("BB".to_string(), silent)]),
+    )?;
+    assert_eq!(
+        router.get_known_properties("instance").await?,
+        vec!["gpu".to_string(), "gpu_count".to_string()]
+    );
+    let refused = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("OSFamily", "Linux")]),
+        )
+        .await
+        .err()
+        .expect("an action for the silent child is refused");
+    assert_eq!(refused.code, Code::Unavailable);
+    assert!(
+        refused
+            .messages
+            .iter()
+            .any(|m| m.contains("'BB'") && m.contains("child_timeout_s")),
+        "{refused:?}"
+    );
+    // The answering child still takes its actions.
+    router
+        .add_action(OperationId::default(), action_with(&[("gpu", "sm_86")]))
+        .await?;
+    assert_eq!(gpu.added_count(), 1);
+    // An operation no child remembers: the probe asks the GPU child, then the
+    // silent one, and ends empty past the timeout instead of waiting for ever.
+    let found: Vec<_> = router
+        .filter_operations(OperationFilter {
+            client_operation_id: Some(OperationId::String("nobody-1".into())),
+            ..Default::default()
+        })
+        .await?
+        .collect()
+        .await;
+    assert!(found.is_empty());
+    assert_eq!(gpu.filter_count(), 1);
     Ok(())
 }
