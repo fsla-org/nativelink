@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::hash::BuildHasher;
 use core::time::Duration;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -34,6 +36,7 @@ use crate::grpc_scheduler::GrpcScheduler;
 use crate::historical_resource_scheduler::{HistoricalResourceScheduler, replica_id, snapshot_key};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::memory_awaited_action_db::MemoryAwaitedActionDb;
+use crate::platform_router_scheduler::PlatformRouterScheduler;
 use crate::property_modifier_scheduler::PropertyModifierScheduler;
 use crate::resource_sketch::ResourceSketch;
 use crate::simple_scheduler::SimpleScheduler;
@@ -58,16 +61,48 @@ pub async fn scheduler_factory(
     store_manager: &StoreManager,
     maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
 ) -> Result<SchedulerFactoryResults, Error> {
-    inner_scheduler_factory(spec, store_manager, maybe_origin_event_tx, None).await
+    let no_schedulers: HashMap<String, Arc<dyn KnownPlatformPropertyProvider>> = HashMap::new();
+    scheduler_factory_with_schedulers(spec, store_manager, maybe_origin_event_tx, &no_schedulers)
+        .await
+}
+
+/// As `scheduler_factory`, with the action schedulers already built, by
+/// name, for a spec that references other schedulers (`platform_router`).
+/// Build a spec only once every name `referenced_schedulers` lists for it is
+/// in `schedulers`.
+pub async fn scheduler_factory_with_schedulers<S: BuildHasher + Sync>(
+    spec: &SchedulerSpec,
+    store_manager: &StoreManager,
+    maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
+    schedulers: &HashMap<String, Arc<dyn KnownPlatformPropertyProvider>, S>,
+) -> Result<SchedulerFactoryResults, Error> {
+    inner_scheduler_factory(spec, store_manager, maybe_origin_event_tx, None, schedulers).await
+}
+
+/// The names of the top-level schedulers a spec uses, nested specs included.
+pub fn referenced_schedulers(spec: &SchedulerSpec) -> Vec<&str> {
+    match spec {
+        SchedulerSpec::Simple(_) | SchedulerSpec::Grpc(_) => Vec::new(),
+        SchedulerSpec::CacheLookup(spec) => referenced_schedulers(&spec.scheduler),
+        SchedulerSpec::PropertyModifier(spec) => referenced_schedulers(&spec.scheduler),
+        SchedulerSpec::HistoricalResource(spec) => referenced_schedulers(&spec.scheduler),
+        SchedulerSpec::PlatformRouter(spec) => spec
+            .routes
+            .iter()
+            .map(|route| route.scheduler.as_str())
+            .chain(spec.default_scheduler.as_deref())
+            .collect(),
+    }
 }
 
 /// `resource_sketch` is the sketch of the `historical_resource` layer above
 /// this spec, if any, handed down so the worker scheduler feeds it.
-async fn inner_scheduler_factory(
+async fn inner_scheduler_factory<S: BuildHasher + Sync>(
     spec: &SchedulerSpec,
     store_manager: &StoreManager,
     maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
     resource_sketch: Option<Arc<ResourceSketch>>,
+    schedulers: &HashMap<String, Arc<dyn KnownPlatformPropertyProvider>, S>,
 ) -> Result<SchedulerFactoryResults, Error> {
     let scheduler: SchedulerFactoryResults = match spec {
         SchedulerSpec::Simple(spec) => {
@@ -81,6 +116,16 @@ async fn inner_scheduler_factory(
             .await?
         }
         SchedulerSpec::Grpc(spec) => (Some(Arc::new(GrpcScheduler::new(spec)?)), None, None),
+        // The children are top-level schedulers in their own right: a simple
+        // child's worker API is served under the child's name, not here.
+        SchedulerSpec::PlatformRouter(spec) => (
+            Some(Arc::new(
+                PlatformRouterScheduler::new(spec, schedulers)
+                    .err_tip(|| "In PlatformRouterScheduler construction")?,
+            )),
+            None,
+            None,
+        ),
         SchedulerSpec::CacheLookup(spec) => {
             let ac_store = store_manager
                 .get_store(&spec.ac_store)
@@ -90,6 +135,7 @@ async fn inner_scheduler_factory(
                 store_manager,
                 maybe_origin_event_tx,
                 resource_sketch,
+                schedulers,
             ))
             .await
             .err_tip(|| "In nested CacheLookupScheduler construction")?;
@@ -105,6 +151,7 @@ async fn inner_scheduler_factory(
                 store_manager,
                 maybe_origin_event_tx,
                 resource_sketch,
+                schedulers,
             ))
             .await
             .err_tip(|| "In nested PropertyModifierScheduler construction")?;
@@ -189,6 +236,7 @@ async fn inner_scheduler_factory(
                 store_manager,
                 maybe_origin_event_tx,
                 spec.learn_from_workers.then(|| sketch.clone()),
+                schedulers,
             ))
             .await
             .err_tip(|| "In nested HistoricalResourceScheduler construction")?;

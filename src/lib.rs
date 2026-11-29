@@ -39,7 +39,9 @@ use nativelink_config::cas_server::{
     ServerConfig, StoreConfig, WithInstanceName, WorkerConfig,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
-use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
+use nativelink_scheduler::default_scheduler_factory::{
+    referenced_schedulers, scheduler_factory_with_schedulers,
+};
 use nativelink_service::ac_server::AcServer;
 use nativelink_service::bep_server::BepServer;
 use nativelink_service::bytestream_server::ByteStreamServer;
@@ -298,20 +300,43 @@ pub async fn build_server(
     let mut action_schedulers = HashMap::new();
     let mut worker_schedulers = HashMap::new();
     let mut resource_sketches = HashMap::new();
-    for SchedulerConfig { name, spec } in cfg.schedulers.iter().flatten() {
-        let (maybe_action_scheduler, maybe_worker_scheduler, maybe_resource_sketch) =
-            scheduler_factory(spec, &store_manager, maybe_origin_event_tx.as_ref())
+    // A scheduler that names others (`platform_router`) is built after them,
+    // whatever the order of the list; the rest are built in list order.
+    let mut pending: Vec<&SchedulerConfig> = cfg.schedulers.iter().flatten().collect();
+    while !pending.is_empty() {
+        let (ready, waiting): (Vec<&SchedulerConfig>, Vec<&SchedulerConfig>) =
+            pending.into_iter().partition(|scheduler_cfg| {
+                referenced_schedulers(&scheduler_cfg.spec)
+                    .iter()
+                    .all(|name| action_schedulers.contains_key(*name))
+            });
+        if ready.is_empty() {
+            let names: Vec<&str> = waiting.iter().map(|c| c.name.as_str()).collect();
+            return Err(make_input_err!(
+                "Schedulers {names:?} name schedulers that are not defined as action schedulers, or name each other in a cycle"
+            ));
+        }
+        for SchedulerConfig { name, spec } in ready {
+            let (maybe_action_scheduler, maybe_worker_scheduler, maybe_resource_sketch) =
+                scheduler_factory_with_schedulers(
+                    spec,
+                    &store_manager,
+                    maybe_origin_event_tx.as_ref(),
+                    &action_schedulers,
+                )
                 .await
                 .err_tip(|| format!("Failed to create scheduler '{name}'"))?;
-        if let Some(action_scheduler) = maybe_action_scheduler {
-            action_schedulers.insert(name.clone(), action_scheduler.clone());
+            if let Some(action_scheduler) = maybe_action_scheduler {
+                action_schedulers.insert(name.clone(), action_scheduler.clone());
+            }
+            if let Some(worker_scheduler) = maybe_worker_scheduler {
+                worker_schedulers.insert(name.clone(), worker_scheduler.clone());
+            }
+            if let Some(resource_sketch) = maybe_resource_sketch {
+                resource_sketches.insert(name.clone(), resource_sketch);
+            }
         }
-        if let Some(worker_scheduler) = maybe_worker_scheduler {
-            worker_schedulers.insert(name.clone(), worker_scheduler.clone());
-        }
-        if let Some(resource_sketch) = maybe_resource_sketch {
-            resource_sketches.insert(name.clone(), resource_sketch);
-        }
+        pending = waiting;
     }
 
     let server_cfgs: Vec<ServerConfig> = cfg.servers.into_iter().collect();

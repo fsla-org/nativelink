@@ -901,3 +901,61 @@ fn simple_spec_from_config_defaults_matches_an_empty_section() {
         )
     );
 }
+
+/// A `platform_router` entry of the `schedulers` list: `match` takes a value
+/// or a set per property, the default is optional, the routes keep their
+/// order.
+#[test]
+fn platform_router_spec_parses_values_sets_and_default() {
+    use nativelink_config::cas_server::SchedulerConfig;
+    use nativelink_config::schedulers::{PlatformRouteValue, SchedulerSpec};
+
+    let config = r#"{
+        name: "ROUTER",
+        platform_router: {
+            routes: [
+                { match: { gpu: "sm_86" }, scheduler: "GPU" },
+                { match: { gpu: ["sm_90", "sm_100"], OSFamily: "Linux" }, scheduler: "BIG" },
+            ],
+            default_scheduler: "CLOUD",
+        },
+    }"#;
+    let parsed: SchedulerConfig = serde_json5::from_str(config).unwrap();
+    assert_eq!(parsed.name, "ROUTER");
+    let SchedulerSpec::PlatformRouter(spec) = parsed.spec else {
+        panic!("expected a platform_router spec, got {:?}", parsed.spec);
+    };
+    assert_eq!(spec.routes.len(), 2);
+    assert_eq!(spec.routes[0].scheduler, "GPU");
+    assert_eq!(
+        spec.routes[0].platform_properties.get("gpu"),
+        Some(&PlatformRouteValue::One("sm_86".into()))
+    );
+    assert_eq!(
+        spec.routes[1].platform_properties.get("gpu"),
+        Some(&PlatformRouteValue::AnyOf(vec![
+            "sm_90".into(),
+            "sm_100".into()
+        ]))
+    );
+    assert_eq!(spec.default_scheduler.as_deref(), Some("CLOUD"));
+    assert_eq!(spec.max_tracked_operations, 100_000);
+
+    let no_default: SchedulerConfig = serde_json5::from_str(
+        r#"{ name: "R", platform_router: { routes: [{ match: {}, scheduler: "A" }] } }"#,
+    )
+    .unwrap();
+    let SchedulerSpec::PlatformRouter(spec) = no_default.spec else {
+        panic!("expected a platform_router spec");
+    };
+    assert_eq!(spec.default_scheduler, None);
+    assert!(spec.routes[0].platform_properties.is_empty());
+
+    // A misspelt field is refused, not ignored.
+    assert!(
+        serde_json5::from_str::<SchedulerConfig>(
+            r#"{ name: "R", platform_router: { routes: [], default: "A" } }"#,
+        )
+        .is_err()
+    );
+}

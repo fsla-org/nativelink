@@ -34,6 +34,7 @@ pub enum SchedulerSpec {
     CacheLookup(CacheLookupSpec),
     PropertyModifier(PropertyModifierSpec),
     HistoricalResource(HistoricalResourceSpec),
+    PlatformRouter(PlatformRouterSpec),
 }
 
 /// When the scheduler matches tasks to workers that are capable of running
@@ -582,6 +583,91 @@ pub struct PropertyModifierSpec {
 
     /// The nested scheduler to use after modifying the properties.
     pub scheduler: Box<SchedulerSpec>,
+}
+
+/// What a route of a `platform_router` requires of one platform property: a
+/// single value, or any value of a set.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum PlatformRouteValue {
+    /// The action's property must equal this value.
+    One(String),
+    /// The action's property must equal one of these values.
+    AnyOf(Vec<String>),
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct PlatformRoute {
+    /// The platform properties an action must carry for this route to take
+    /// it, each with the given value or one of the given values. Every listed
+    /// property must match; properties the route does not list are ignored,
+    /// and an action that lacks a listed property does not match. An empty
+    /// map matches every action.
+    ///
+    /// Example: `{ "gpu": "sm_86", "OSFamily": ["Linux", "linux"] }`
+    #[serde(rename = "match", default)]
+    pub platform_properties: HashMap<String, PlatformRouteValue>,
+
+    /// The name of the scheduler, in the top-level `schedulers` list, that
+    /// actions matching this route are sent to.
+    pub scheduler: String,
+}
+
+const fn default_platform_router_max_tracked_operations() -> usize {
+    100_000
+}
+
+/// A scheduler that sends each action to one of several named schedulers by
+/// the action's platform properties: the first route whose `match` the
+/// action satisfies takes it, else the default scheduler. The platform
+/// properties are passed on unchanged.
+///
+/// `WaitExecution` and other lookups of an operation go to the scheduler
+/// that took it. The router remembers which one for up to
+/// `max_tracked_operations` operations (least recently used first out); an
+/// operation it no longer remembers is looked up in each child in turn.
+///
+/// The children are other entries of the top-level `schedulers` list,
+/// referenced by name, so each keeps its own name for the worker API (a
+/// `simple` child's workers connect to the child, not to the router).
+///
+/// Example:
+/// ```json5
+/// {
+///   name: "ROUTER",
+///   platform_router: {
+///     routes: [{ match: { gpu: ["sm_86", "sm_90"] }, scheduler: "GPU" }],
+///     default_scheduler: "CLOUD",
+///   },
+/// }
+/// ```
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct PlatformRouterSpec {
+    /// The routes, tried in order; the first that matches takes the action.
+    #[serde(default)]
+    pub routes: Vec<PlatformRoute>,
+
+    /// The scheduler that takes an action no route matches. When unset, such
+    /// an action is refused with an `InvalidArgument` error that lists its
+    /// platform properties.
+    /// Default: unset.
+    #[serde(default)]
+    pub default_scheduler: Option<String>,
+
+    /// How many operations the router remembers the scheduler of. A lookup of
+    /// an operation it has forgotten asks each child in turn, so a smaller
+    /// number costs lookups, not correctness.
+    /// Default: 100000.
+    #[serde(
+        default = "default_platform_router_max_tracked_operations",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub max_tracked_operations: usize,
 }
 
 const fn default_historical_resource_refresh_interval_s() -> u64 {
