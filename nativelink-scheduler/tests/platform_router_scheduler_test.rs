@@ -41,6 +41,7 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
+use nativelink_util::telemetry::ClientHeaders;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
@@ -738,6 +739,7 @@ fn placed_spec(placer: &str, place: &[&str], max_retries: u32) -> PlatformRouter
             timeout_s: 5,
             max_retries,
             check_interval_s: 1,
+            headers: vec!["X-Fsla-Time-Value".to_string()],
         }),
     }
 }
@@ -1102,5 +1104,36 @@ async fn a_placed_route_is_refused_without_a_placer_or_beside_a_scheduler() -> R
     both.routes[0].scheduler = "CLOUD".to_string();
     let error = PlatformRouterScheduler::new(&both, &children(&[&modal, &cloud])).unwrap_err();
     assert!(error.message_string().contains("never both"), "{error:?}");
+    Ok(())
+}
+
+/// The placer is handed the request headers its spec names, from the
+/// action's first request (a client's word on how this invocation is placed,
+/// no part of the action's key), and no others.
+#[nativelink_test]
+async fn the_placer_is_handed_the_named_client_headers() -> Result<(), Error> {
+    use opentelemetry::context::FutureExt;
+
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|_, _| json!({"scheduler": "MODAL"}));
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let headers = ClientHeaders(Arc::new(HashMap::from([
+        ("x-fsla-time-value".to_string(), "0".to_string()),
+        ("authorization".to_string(), "secret".to_string()),
+    ])));
+    router
+        .add_action(OperationId::default(), action_with(&[("gpu_arch", "sm_90a")]))
+        .with_context(opentelemetry::Context::current().with_value(headers))
+        .await?;
+    router
+        .add_action(OperationId::default(), action_with(&[("gpu_arch", "sm_90a")]))
+        .await?;
+    let places = placer.of("place");
+    assert_eq!(places[0]["headers"], json!({"x-fsla-time-value": "0"}));
+    assert_eq!(places[1]["headers"], json!({}));
     Ok(())
 }

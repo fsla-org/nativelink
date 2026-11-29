@@ -645,7 +645,8 @@ const fn default_placer_check_interval_s() -> u64 {
 ///
 /// Each request is one JSON object on one line, each answer one line:
 /// - `{"op": "place", "operation", "action_digest", "command_digest",
-///   "properties", "timeout_s", "candidates", "attempt", "tried", "why"}`
+///   "properties", "timeout_s", "candidates", "attempt", "tried", "why",
+///   "headers"}`
 ///   -> `{"scheduler": "<one of candidates>"}` or `{"refused": "<why>"}`:
 ///   a refusal fails the action with `FailedPrecondition` carrying the
 ///   placer's words;
@@ -695,6 +696,15 @@ pub struct PlacerSpec {
         deserialize_with = "convert_duration_with_shellexpand"
     )]
     pub check_interval_s: u64,
+
+    /// The client's request headers (by name, any case) handed to the
+    /// placer with each placement, as `"headers": {name: value}`: a client
+    /// states how it wants this invocation's actions placed (Bazel's
+    /// `--remote_exec_header`), which is no part of an action's key. Kept
+    /// from the action's first request for its retries.
+    /// Default: none.
+    #[serde(default)]
+    pub headers: Vec<String>,
 }
 
 const fn default_platform_router_max_tracked_operations() -> usize {

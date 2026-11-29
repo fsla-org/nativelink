@@ -37,6 +37,7 @@ use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
 use nativelink_util::origin_event::OriginMetadata;
+use nativelink_util::telemetry::ClientHeaders;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -80,6 +81,8 @@ struct Placer {
     timeout: Duration,
     max_retries: u32,
     check_interval: Duration,
+    /// The client headers handed on, lowercase.
+    headers: Vec<String>,
 }
 
 impl Placer {
@@ -89,7 +92,20 @@ impl Placer {
             timeout: Duration::from_secs(spec.timeout_s.max(1)),
             max_retries: spec.max_retries,
             check_interval: Duration::from_secs(spec.check_interval_s.max(1)),
+            headers: spec.headers.iter().map(|name| name.to_lowercase()).collect(),
         }
+    }
+
+    /// The headers of the request being served that the placer is handed.
+    fn client_headers(&self) -> BTreeMap<String, String> {
+        let context = opentelemetry::Context::current();
+        let Some(all) = context.get::<ClientHeaders>() else {
+            return BTreeMap::new();
+        };
+        self.headers
+            .iter()
+            .filter_map(|name| all.0.get(name).map(|value| (name.clone(), value.clone())))
+            .collect()
     }
 
     /// One request and its answer, bounded by `timeout`: past it, or when
@@ -200,6 +216,9 @@ struct Placement {
     client_operation_id: OperationId,
     action_info: Arc<ActionInfo>,
     candidates: Vec<usize>,
+    /// The client headers the placer is handed (`PlacerSpec::headers`), from
+    /// the action's first request.
+    headers: BTreeMap<String, String>,
     state: async_lock::Mutex<PlacementState>,
 }
 
@@ -296,6 +315,7 @@ impl Shared {
                 "attempt": attempt,
                 "tried": self.names(tried),
                 "why": why,
+                "headers": placement.headers,
             }))
             .await?;
         if let Some(Value::String(name)) = answer.get("scheduler") {
@@ -728,10 +748,16 @@ impl PlatformRouterScheduler {
         candidates: Vec<usize>,
     ) -> Result<Box<dyn ActionStateResult>, Error> {
         let shared = &self.shared;
+        let headers = shared
+            .placer
+            .as_ref()
+            .map(Placer::client_headers)
+            .unwrap_or_default();
         let mut placement = Placement {
             client_operation_id,
             action_info,
             candidates,
+            headers,
             state: async_lock::Mutex::new(PlacementState {
                 attempt: 0,
                 child: 0,
