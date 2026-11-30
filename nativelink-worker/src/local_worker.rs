@@ -488,11 +488,15 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         peak_memory_kb,
                     })
                     .collect();
+                // The ones still fetching their inputs, so the scheduler
+                // counts Action.timeout from the command's start.
+                let fetching_operation_ids = running_actions_manager.fetching_operations();
                 let request = KeepAliveRequest {
                     load,
                     running_operations: Some(RunningOperations {
                         operation_ids,
                         memory,
+                        fetching_operation_ids,
                     }),
                 };
                 if let Err(e) = grpc_client.keep_alive(request).await {

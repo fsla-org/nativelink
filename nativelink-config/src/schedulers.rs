@@ -517,6 +517,18 @@ pub struct GrpcSpec {
     /// build metadata) are always forwarded.
     #[serde(default)]
     pub forward_headers: Vec<String>,
+
+    /// Headers this scheduler sets on every request to the upstream, each a
+    /// header name to the path of a file holding its value (surrounding
+    /// whitespace trimmed), read once when the scheduler is built. An API key
+    /// the upstream takes is so held by this server alone, never by its
+    /// clients: a header named here is the scheduler's own, a client's header
+    /// of that name is never forwarded, and `forward_headers` may not name it.
+    /// A file's content is never logged or shown.
+    ///
+    /// Example: `{"x-buildbuddy-api-key": "/etc/nativelink/buildbuddy.key"}`
+    #[serde(default)]
+    pub header_files: HashMap<String, String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]

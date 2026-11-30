@@ -510,6 +510,28 @@ impl WorkerConnection {
                 .err_tip(
                     || "Could not process the running operations report in inner_keep_alive()",
                 )?;
+            // An operation still fetching its inputs has not started its
+            // command, which is where Action.timeout counts from: its last
+            // update moves to now, so the scheduler's deadline (Action.timeout
+            // and the grace past the later of the assignment and the last
+            // update) runs from the fetch's end, within one keepalive.
+            for operation_id in running.fetching_operation_ids {
+                let operation_id = OperationId::from(operation_id);
+                match self
+                    .scheduler
+                    .update_action(&self.worker_id, &operation_id, UpdateOperationType::KeepAlive)
+                    .await
+                {
+                    // No longer this worker's: nothing to keep alive.
+                    Ok(()) => {}
+                    Err(err) if err.code == Code::FailedPrecondition => {}
+                    Err(err) => warn!(
+                        %operation_id,
+                        ?err,
+                        "Could not refresh an operation whose inputs the worker is fetching"
+                    ),
+                }
+            }
         }
         Ok(())
     }

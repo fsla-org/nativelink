@@ -1091,14 +1091,19 @@ where
 
         // Honor the per-action `Action.timeout` from the RBE protocol as a
         // backend wall-clock deadline, in every liveness case below. The
-        // worker enforces the same timeout, but its clock starts when the
-        // command starts, after the inputs are fetched, which the scheduler
-        // cannot observe. Enforcing it at `Action.timeout` from assignment
-        // would pre-empt every live worker's own DEADLINE_EXCEEDED result, so
-        // allow `no_event_action_timeout` more, measured from the later of the
+        // worker enforces the same timeout, its clock starting when the
+        // command starts, after the inputs are fetched. A worker that reports
+        // the operations it is still fetching (`RunningOperations.
+        // fetching_operation_ids`) refreshes their last update on each
+        // keepalive, so the anchor below is the command's start, within one
+        // keepalive; a worker that does not report is timed from its
+        // assignment. Enforcing it at `Action.timeout` from the anchor would
+        // pre-empt every live worker's own DEADLINE_EXCEEDED result, so allow
+        // `no_event_action_timeout` more, measured from the later of the
         // assignment and the worker's last update: a live worker then reports
-        // first, and a wedged one (hung input fetch, unkillable child, broken
-        // external timeout, orphan) is still ended here.
+        // first, and a wedged one (unkillable child, broken external timeout,
+        // orphan; a hung input fetch on a worker that does not report its
+        // fetches) is still ended here.
         let action_timeout = awaited_action.action_info().timeout;
         if action_timeout > Duration::ZERO {
             let anchor = awaited_action

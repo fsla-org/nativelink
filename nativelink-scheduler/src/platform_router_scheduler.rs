@@ -15,7 +15,7 @@
 use core::future::Future;
 use core::hash::BuildHasher;
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -33,6 +33,7 @@ use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, OperationId,
 };
+use nativelink_util::background_spawn;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
@@ -77,7 +78,7 @@ impl Route {
 
 /// The placer's client (`PlacerSpec`): one JSON line out, one back, per
 /// connection to its Unix socket.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Placer {
     socket: PathBuf,
     timeout: Duration,
@@ -167,6 +168,9 @@ enum Outcome {
     Cached,
     /// The command ran past its timeout: its result, never retried.
     Timeout,
+    /// The operation's last watcher went away before the attempt ended (the
+    /// client cancelled or disconnected): nobody waits for it any more.
+    Cancelled,
     /// No result: a lost worker, no worker, a store fault, or the placer's
     /// word that the scheduler's workers will not come.
     Fault,
@@ -178,6 +182,7 @@ impl Outcome {
             Self::Result => "result",
             Self::Cached => "cached",
             Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
             Self::Fault => "fault",
         }
     }
@@ -230,6 +235,46 @@ struct Placement {
     /// the action's first request.
     headers: BTreeMap<String, String>,
     state: async_lock::Mutex<PlacementState>,
+    /// The `PlacedActionStateResult`s alive for the operation: when the last
+    /// goes before its attempt ended, the placer hears that attempt end
+    /// (`Outcome::Cancelled`) and lets its reservation go.
+    watchers: AtomicUsize,
+}
+
+/// An attempt the placer placed whose end it has not heard: dropped armed (the
+/// add to its child abandoned midway, as when Bazel cancels the step while its
+/// inputs are copied or its child is asked), the placer is told it ended
+/// `cancelled`, so its reservation goes.
+struct Unreported {
+    placer: Option<Placer>,
+    done: Value,
+}
+
+impl Unreported {
+    /// Its end told by the caller (or handed on to a watcher).
+    fn disarm(mut self) {
+        self.placer = None;
+    }
+}
+
+impl Drop for Unreported {
+    fn drop(&mut self) {
+        let Some(placer) = self.placer.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let done = core::mem::take(&mut self.done);
+        background_spawn!("platform_router_add_abandoned", async move {
+            if let Err(error) = placer.ask(&done).await {
+                warn!(
+                    ?error,
+                    "platform_router could not tell the placer an abandoned attempt ended"
+                );
+            }
+        });
+    }
 }
 
 /// What the router and the action state results it hands out share.
@@ -451,6 +496,18 @@ impl Shared {
             if attempt > 0 {
                 self.retried_attempts.fetch_add(1, Ordering::Relaxed);
             }
+            let unreported = Unreported {
+                placer: self.placer.clone(),
+                done: self.done_request(
+                    placement,
+                    child,
+                    attempt,
+                    Outcome::Cancelled,
+                    None,
+                    Some("the add of the attempt to its child was abandoned (cancelled or its client gone)"),
+                    false,
+                ),
+            };
             let name = &self.child_names[child];
             info!(
                 child = name,
@@ -479,6 +536,9 @@ impl Shared {
             .await;
             match added {
                 Ok((result, child_operation_id)) => {
+                    // Its end is the watcher's to tell from here (no await
+                    // comes before the caller makes one).
+                    unreported.disarm();
                     self.routed_actions.fetch_add(1, Ordering::Relaxed);
                     return Ok((attempt, child, result, child_operation_id));
                 }
@@ -497,6 +557,7 @@ impl Shared {
                         retry,
                     )
                     .await;
+                    unreported.disarm();
                     if !retry {
                         return Err(error);
                     }
@@ -524,8 +585,29 @@ impl Shared {
         let Ok(placer) = self.placer() else {
             return;
         };
+        let request = self.done_request(placement, child, attempt, outcome, result, error, retried);
+        if let Err(error) = placer.ask(&request).await {
+            warn!(
+                ?error,
+                "platform_router could not tell the placer how an attempt ended"
+            );
+        }
+    }
+
+    /// The placer's `done` request for an attempt's end.
+    #[allow(clippy::too_many_arguments)]
+    fn done_request(
+        &self,
+        placement: &Placement,
+        child: usize,
+        attempt: u32,
+        outcome: Outcome,
+        result: Option<&ActionResult>,
+        error: Option<&str>,
+        retried: bool,
+    ) -> Value {
         let metadata = result.map(|result| &result.execution_metadata);
-        let request = json!({
+        json!({
             "op": "done",
             "operation": placement.placer_id.to_string(),
             "scheduler": self.child_names[child],
@@ -541,13 +623,7 @@ impl Shared {
             }),
             "worker": metadata.map(|m| m.worker.clone()),
             "retried": retried,
-        });
-        if let Err(error) = placer.ask(&request).await {
-            warn!(
-                ?error,
-                "platform_router could not tell the placer how an attempt ended"
-            );
-        }
+        })
     }
 
     /// The placer's word on an attempt waiting in its child's queue: a fault
@@ -881,6 +957,7 @@ impl PlatformRouterScheduler {
                 tried: Vec::new(),
                 reported: HashSet::new(),
             }),
+            watchers: AtomicUsize::new(0),
         };
         let mut tried = Vec::new();
         let (attempt, child, result, child_operation_id) =
@@ -901,14 +978,13 @@ impl PlatformRouterScheduler {
             .lock()
             .put(child_operation_id.clone(), placement.clone());
         shared.operations.lock().put(child_operation_id, child);
-        Ok(Box::new(PlacedActionStateResult {
-            shared: shared.clone(),
+        Ok(Box::new(PlacedActionStateResult::new(
+            shared.clone(),
             placement,
-            inner: result,
+            result,
             attempt,
             child,
-            waiting: true,
-        }))
+        )))
     }
 
     async fn inner_filter_operations(
@@ -940,14 +1016,13 @@ impl PlatformRouterScheduler {
                 let Some(inner) = found.next().await else {
                     return Ok(stream::empty().boxed());
                 };
-                let watched: Box<dyn ActionStateResult> = Box::new(PlacedActionStateResult {
-                    shared: shared.clone(),
+                let watched: Box<dyn ActionStateResult> = Box::new(PlacedActionStateResult::new(
+                    shared.clone(),
                     placement,
                     inner,
                     attempt,
                     child,
-                    waiting: true,
-                });
+                ));
                 return Ok(stream::once(async move { watched }).boxed());
             }
             let remembered = shared.operations.lock().get(&client_operation_id).copied();
@@ -1039,7 +1114,8 @@ impl Event {
 /// A placed action's state as its client sees it: its latest attempt's, under
 /// the id of its first. An attempt that ends without a result -- or that the
 /// placer says will get no worker -- is placed again while retries last; the
-/// placer hears how each attempt ended.
+/// placer hears how each attempt ended, an attempt nobody watches any more
+/// (the last of these dropped before it ended) as `cancelled`.
 struct PlacedActionStateResult {
     shared: Arc<Shared>,
     placement: Arc<Placement>,
@@ -1052,6 +1128,26 @@ struct PlacedActionStateResult {
 }
 
 impl PlacedActionStateResult {
+    /// A watcher of `placement`'s attempt `attempt` on `child`, counted
+    /// among the operation's watchers until it is dropped.
+    fn new(
+        shared: Arc<Shared>,
+        placement: Arc<Placement>,
+        inner: Box<dyn ActionStateResult>,
+        attempt: u32,
+        child: usize,
+    ) -> Self {
+        placement.watchers.fetch_add(1, Ordering::AcqRel);
+        Self {
+            shared,
+            placement,
+            inner,
+            attempt,
+            child,
+            waiting: true,
+        }
+    }
+
     /// The state with the id the client knows.
     fn as_client(&self, mut state: Arc<ActionState>) -> Arc<ActionState> {
         if state.client_operation_id != self.placement.client_operation_id {
@@ -1163,6 +1259,54 @@ impl PlacedActionStateResult {
             .placer
             .as_ref()
             .is_some_and(|placer| self.attempt < placer.max_retries)
+    }
+}
+
+/// The last watcher of an operation gone (Bazel cancelled the step, its
+/// client disconnected, a lookup's watcher was the last): the latest attempt,
+/// unless its end was already told, is told to the placer as `cancelled`, so
+/// the placer lets its reservation go. Its child keeps the attempt; a later
+/// lookup watches it again, its end then untold (told once an attempt).
+impl Drop for PlacedActionStateResult {
+    fn drop(&mut self) {
+        if self.placement.watchers.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        // Outside a runtime (the server shutting down) nothing is told.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let shared = self.shared.clone();
+        let placement = self.placement.clone();
+        background_spawn!("platform_router_watchers_gone", async move {
+            let (attempt, child) = {
+                let mut state = placement.state.lock().await;
+                let latest = state.attempt;
+                // A watcher came back while this waited for the lock.
+                if placement.watchers.load(Ordering::Acquire) != 0 || !state.reported.insert(latest)
+                {
+                    return;
+                }
+                (state.attempt, state.child)
+            };
+            debug!(
+                child = shared.child_names[child],
+                attempt,
+                digest = %placement.action_info.digest(),
+                "platform_router: a placed action's last watcher went before it ended"
+            );
+            shared
+                .report(
+                    &placement,
+                    child,
+                    attempt,
+                    Outcome::Cancelled,
+                    None,
+                    Some("the operation's last watcher went before the attempt ended (cancelled or its client gone)"),
+                    false,
+                )
+                .await;
+        });
     }
 }
 

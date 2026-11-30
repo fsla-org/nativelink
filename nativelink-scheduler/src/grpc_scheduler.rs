@@ -44,6 +44,7 @@ use parking_lot::Mutex;
 use tokio::select;
 use tokio::sync::watch;
 use tokio::time::sleep;
+use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
 use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
@@ -102,6 +103,60 @@ impl ActionStateResult for GrpcActionStateResult {
     }
 }
 
+/// The headers the scheduler sets itself (`GrpcSpec::header_files`): their
+/// values are keys, so its `Debug` names the headers alone.
+struct OwnHeaders(Vec<(MetadataKey<Ascii>, MetadataValue<Ascii>)>);
+
+impl core::fmt::Debug for OwnHeaders {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name.as_str()))
+            .finish()
+    }
+}
+
+impl OwnHeaders {
+    /// Each header's value read from its file; an error names the header and
+    /// the path, never what the file holds.
+    fn read(header_files: &HashMap<String, String>) -> Result<Self, Error> {
+        let mut headers = Vec::with_capacity(header_files.len());
+        for (name, path) in header_files {
+            let key = MetadataKey::<Ascii>::from_bytes(name.to_lowercase().as_bytes())
+                .map_err(|_| {
+                    make_err!(
+                        Code::InvalidArgument,
+                        "grpc scheduler header_files names '{name}', which is not an ASCII header name"
+                    )
+                })?;
+            let text = std::fs::read_to_string(path).map_err(|err| {
+                make_err!(
+                    Code::InvalidArgument,
+                    "grpc scheduler header '{name}': its file {path} cannot be read ({:?})",
+                    err.kind()
+                )
+            })?;
+            let trimmed = text.trim();
+            error_if!(
+                trimmed.is_empty(),
+                "grpc scheduler header '{name}': its file {path} is empty"
+            );
+            let mut value = MetadataValue::<Ascii>::try_from(trimmed).map_err(|_| {
+                make_err!(
+                    Code::InvalidArgument,
+                    "grpc scheduler header '{name}': its file {path} holds no valid header value"
+                )
+            })?;
+            value.set_sensitive(true);
+            headers.push((key, value));
+        }
+        Ok(Self(headers))
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(name, _)| name.as_str())
+    }
+}
+
 #[derive(Debug, MetricsComponent)]
 pub struct GrpcScheduler {
     #[metric(group = "property_managers")]
@@ -109,6 +164,7 @@ pub struct GrpcScheduler {
     retrier: Retrier,
     connection_manager: ConnectionManager,
     forward_headers: Vec<String>,
+    own_headers: OwnHeaders,
 }
 
 impl GrpcScheduler {
@@ -121,6 +177,21 @@ impl GrpcScheduler {
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
     ) -> Result<Self, Error> {
         let endpoint = tls_utils::endpoint(&spec.endpoint)?;
+        let own_headers = OwnHeaders::read(&spec.header_files)?;
+        let forward_headers: Vec<String> = spec
+            .forward_headers
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        if let Some(name) = own_headers
+            .names()
+            .find(|name| forward_headers.iter().any(|forwarded| forwarded == name))
+        {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "grpc scheduler forward_headers names '{name}', a header it sets itself (header_files): a client's is never forwarded"
+            ));
+        }
         Ok(Self {
             supported_props: Mutex::new(HashMap::new()),
             retrier: Retrier::new(
@@ -136,11 +207,8 @@ impl GrpcScheduler {
                 spec.retry.clone(),
                 jitter_fn,
             ),
-            forward_headers: spec
-                .forward_headers
-                .iter()
-                .map(|name| name.to_lowercase())
-                .collect(),
+            forward_headers,
+            own_headers,
         })
     }
 
@@ -148,11 +216,16 @@ impl GrpcScheduler {
     /// client's nominated headers, the trace and the baggage. The upstream
     /// reads the identity and the build metadata from the baggage as this
     /// server did; a bare request would leave its origin events anonymous and
-    /// its buck2 isolation off.
+    /// its buck2 isolation off. The scheduler's own headers (`header_files`)
+    /// go last, so none of the client's of those names reaches the upstream.
     fn enrich_request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
         forward_client_headers(&mut request, &self.forward_headers);
         inject_context(&mut request);
+        let metadata = request.metadata_mut();
+        for (name, value) in &self.own_headers.0 {
+            metadata.insert(name.clone(), value.clone());
+        }
         request
     }
 

@@ -2995,6 +2995,10 @@ pub struct RunningActionImpl {
     /// The sampler's latest memory figure and the pressure monitor's kill
     /// request; see [`ActionMemoryWatch`].
     memory_watch: Arc<ActionMemoryWatch>,
+    /// Set when the command starts (`execute`): until then the worker is
+    /// preparing the action and fetching its inputs, which the keepalive
+    /// reports (`RunningActionsManager::fetching_operations`).
+    command_started: AtomicBool,
 }
 
 impl RunningActionImpl {
@@ -3060,6 +3064,7 @@ impl RunningActionImpl {
             // Only needs to be cleaned up after a prepare_action call, set there.
             did_cleanup: AtomicBool::new(true),
             memory_watch: Arc::new(ActionMemoryWatch::default()),
+            command_started: AtomicBool::new(false),
         }
     }
 
@@ -3561,6 +3566,7 @@ impl RunningActionImpl {
     }
 
     async fn inner_execute(self: Arc<Self>) -> Result<Arc<Self>, Error> {
+        self.command_started.store(true, Ordering::Release);
         let (command_proto, mut kill_channel_rx) = {
             let mut state = self.state.lock();
             state.execution_metadata.execution_start_timestamp =
@@ -5127,6 +5133,14 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     fn memory_peaks(&self) -> Vec<(String, u64)> {
         Vec::new()
     }
+
+    /// The running operations whose command has not started (their inputs
+    /// still fetching), for the keepalive: the scheduler counts
+    /// `Action.timeout` from the command's start. Empty where nothing
+    /// tracks it, and the scheduler then counts from the assignment.
+    fn fetching_operations(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A function to get the current system time, used to allow mocking for tests
@@ -6506,6 +6520,17 @@ impl RunningActionsManager for RunningActionsManagerImpl {
             .filter_map(|(operation_id, action)| {
                 let peak_kb = action.upgrade()?.memory_watch.peak_memory_kb();
                 (peak_kb > 0).then(|| (operation_id.to_string(), peak_kb))
+            })
+            .collect()
+    }
+
+    fn fetching_operations(&self) -> Vec<String> {
+        self.running_actions
+            .lock()
+            .iter()
+            .filter_map(|(operation_id, action)| {
+                let started = action.upgrade()?.command_started.load(Ordering::Acquire);
+                (!started).then(|| operation_id.to_string())
             })
             .collect()
     }

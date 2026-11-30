@@ -1149,3 +1149,170 @@ async fn the_placer_is_handed_the_named_client_headers() -> Result<(), Error> {
     assert_eq!(places[1]["headers"], json!({}));
     Ok(())
 }
+
+/// The placer's `done` requests, waited for until there are `count` (at most
+/// five seconds: a dropped watcher tells the placer from a task of its own).
+async fn dones(placer: &FakePlacer, count: usize) -> Vec<Value> {
+    for _ in 0..500 {
+        let done = placer.of("done");
+        if done.len() >= count {
+            return done;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    placer.of("done")
+}
+
+/// Amendment 7: an operation nobody watches any more (Bazel cancelled the
+/// step, its client went) before its attempt ended is told to the placer as
+/// `cancelled`, once, when its last watcher goes -- a lookup's watcher going
+/// while the client's lives tells nothing -- so the placer lets its
+/// reservation go.
+#[nativelink_test]
+async fn a_placed_action_nobody_watches_any_more_lets_its_reservation_go() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|request, _| {
+        if request["op"] == "place" {
+            json!({"scheduler": "MODAL"})
+        } else {
+            json!({})
+        }
+    });
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let result = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    let operation = operation_id_of(result.as_ref()).await;
+    let looked_up = router
+        .filter_operations(OperationFilter {
+            client_operation_id: Some(operation.clone()),
+            ..Default::default()
+        })
+        .await?
+        .next()
+        .await
+        .expect("the operation is found");
+    drop(looked_up);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(placer.of("done").len(), 0, "the client still watches");
+    drop(result);
+    let done = dones(&placer, 1).await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(
+        (
+            &done[0]["scheduler"],
+            &done[0]["attempt"],
+            &done[0]["outcome"],
+            &done[0]["retried"]
+        ),
+        (&json!("MODAL"), &json!(0), &json!("cancelled"), &json!(false))
+    );
+    assert_eq!(done[0]["operation"], placer.of("place")[0]["operation"]);
+    // A later lookup watches the attempt its child kept; its end was told.
+    let mut again = router
+        .filter_operations(OperationFilter {
+            client_operation_id: Some(operation),
+            ..Default::default()
+        })
+        .await?
+        .next()
+        .await
+        .expect("the operation is found again");
+    // Each lookup of the recording child is a watch of its own: the third.
+    modal.send(2, completed(0, None));
+    let (state, _) = again.changed().await?;
+    assert!(matches!(state.stage, ActionStage::Completed(_)));
+    drop(again);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(placer.of("done").len(), 1);
+    Ok(())
+}
+
+/// An action whose end its watcher told is never told again when the watcher
+/// goes.
+#[nativelink_test]
+async fn a_placed_action_that_ended_is_told_once() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|request, _| {
+        if request["op"] == "place" {
+            json!({"scheduler": "MODAL"})
+        } else {
+            json!({})
+        }
+    });
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let mut result = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    modal.send(0, completed(0, None));
+    result.changed().await?;
+    drop(result);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let done = placer.of("done");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0]["outcome"], json!("result"));
+    Ok(())
+}
+
+/// An attempt abandoned while it is added to its child (Bazel cancels the
+/// step while the router waits on the child) is told to the placer as
+/// `cancelled`: it was placed, so it holds a reservation.
+#[nativelink_test]
+async fn an_attempt_abandoned_while_it_is_added_is_told_cancelled() -> Result<(), Error> {
+    let silent: Arc<dyn KnownPlatformPropertyProvider> = Arc::new(SilentScheduler { name: "MODAL" });
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let cloud_child: Arc<dyn KnownPlatformPropertyProvider> = cloud.clone();
+    let placer = FakePlacer::start(|request, _| {
+        if request["op"] == "place" {
+            json!({"scheduler": "MODAL"})
+        } else {
+            json!({})
+        }
+    });
+    let router = Arc::new(PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &HashMap::from([
+            ("MODAL".to_string(), silent),
+            ("CLOUD".to_string(), cloud_child),
+        ]),
+    )?);
+    let adding = router.clone();
+    let add = background_spawn!("placement_test_abandoned", async move {
+        drop(
+            adding
+                .add_action(
+                    OperationId::default(),
+                    action_with(&[("gpu_arch", "sm_90a")]),
+                )
+                .await,
+        );
+    });
+    while placer.of("place").is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(placer.of("done").len(), 0);
+    add.abort();
+    drop(add.await);
+    let done = dones(&placer, 1).await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(
+        (&done[0]["scheduler"], &done[0]["attempt"], &done[0]["outcome"]),
+        (&json!("MODAL"), &json!(0), &json!("cancelled"))
+    );
+    Ok(())
+}

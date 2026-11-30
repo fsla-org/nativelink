@@ -74,6 +74,7 @@ const INSTANCE_NAME: &str = "main";
 const UPSTREAM_OPERATION_ID: &str = "op-1";
 const IDENTITY: &str = "alice";
 const TOKEN: &str = "Bearer token";
+const BUILDBUDDY_KEY_HEADER: &str = "x-buildbuddy-api-key";
 
 /// What the upstream saw on one call, read from the context the server's
 /// middleware built out of the request headers.
@@ -82,6 +83,7 @@ struct Seen {
     rpc: &'static str,
     identity: Option<String>,
     authorization: Option<String>,
+    buildbuddy_key: Option<String>,
 }
 
 fn observe(rpc: &'static str) -> Seen {
@@ -95,6 +97,9 @@ fn observe(rpc: &'static str) -> Seen {
         authorization: context
             .get::<ClientHeaders>()
             .and_then(|headers| headers.0.get("authorization").cloned()),
+        buildbuddy_key: context
+            .get::<ClientHeaders>()
+            .and_then(|headers| headers.0.get(BUILDBUDDY_KEY_HEADER).cloned()),
     }
 }
 
@@ -321,6 +326,7 @@ async fn grpc_scheduler_forwards_the_client_and_resolves_its_operation() -> Resu
         connections_per_endpoint: 0,
         // Mixed case on purpose, header names are case-insensitive.
         forward_headers: vec!["Authorization".to_string()],
+        header_files: HashMap::new(),
     })?);
     let front = make_execution_server(&store_manager, scheduler.clone())?;
 
@@ -388,6 +394,142 @@ async fn grpc_scheduler_forwards_the_client_and_resolves_its_operation() -> Resu
     Ok(())
 }
 
+/// The scheduler's own key: `header_files` names the file the key is read
+/// from (the fixture's here), the upstream sees that key on Execute,
+/// `WaitExecution` and `GetCapabilities`, and a client's header of that name
+/// never reaches it -- the client holds no key the upstream reads.
+#[nativelink_test]
+async fn grpc_scheduler_holds_its_own_key_and_never_forwards_the_client_s() -> Result<(), Error> {
+    const FIXTURE_KEY: &str = "fixture-key-not-a-real-one";
+    const CLIENT_KEY: &str = "the-client-s-key";
+    init_propagator();
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = serialize_and_upload_message(
+        &Command::default(),
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+    let action_digest = serialize_and_upload_message(
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(command_digest.into()),
+            ..Default::default()
+        },
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+    let key_file =
+        std::env::temp_dir().join(format!("nl-grpc-scheduler-key-{}.txt", std::process::id()));
+    std::fs::write(&key_file, format!("{FIXTURE_KEY}\n"))?;
+    let spec = |forward_headers: Vec<String>, path: &str| GrpcSpec {
+        endpoint: GrpcEndpoint {
+            address: "http://127.0.0.1:1".to_string(),
+            tls_config: None,
+            concurrency_limit: None,
+            connect_timeout_s: 0,
+            tcp_keepalive_s: 0,
+            http2_keepalive_interval_s: 0,
+            http2_keepalive_timeout_s: 0,
+        },
+        retry: Retry::default(),
+        max_concurrent_requests: 0,
+        connections_per_endpoint: 0,
+        forward_headers,
+        // Mixed case on purpose, header names are case-insensitive.
+        header_files: HashMap::from([("X-BuildBuddy-API-Key".to_string(), path.to_string())]),
+    };
+    let key_path = key_file.to_string_lossy().into_owned();
+
+    // A spec forwarding the client's header of a name the scheduler sets
+    // itself is refused; a file that cannot be read is named, not shown.
+    let refused =
+        GrpcScheduler::new(&spec(vec![BUILDBUDDY_KEY_HEADER.to_string()], &key_path)).unwrap_err();
+    assert!(
+        refused.message_string().contains("sets itself"),
+        "{refused:?}"
+    );
+    let unreadable = GrpcScheduler::new(&spec(vec![], "/nonexistent/key")).unwrap_err();
+    assert!(
+        unreadable.message_string().contains("/nonexistent/key"),
+        "{unreadable:?}"
+    );
+
+    let upstream = Arc::new(RecordingScheduler::default());
+    let port = serve_upstream(&store_manager, upstream.clone()).await?;
+    let mut held = spec(vec!["authorization".to_string()], &key_path);
+    held.endpoint.address = format!("http://127.0.0.1:{port}");
+    let scheduler = Arc::new(GrpcScheduler::new(&held)?);
+    // Its Debug names the header, never the key.
+    let shown = format!("{scheduler:?}");
+    assert!(shown.contains(BUILDBUDDY_KEY_HEADER), "{shown}");
+    assert!(!shown.contains(FIXTURE_KEY), "{shown}");
+    let front = make_execution_server(&store_manager, scheduler.clone())?;
+
+    // The client sends a key of its own, and a token that is forwarded.
+    let client = Context::current_with_baggage(vec![KeyValue::new(ENDUSER_ID, IDENTITY)])
+        .with_value(ClientHeaders(Arc::new(HashMap::from([
+            ("authorization".to_string(), TOKEN.to_string()),
+            (BUILDBUDDY_KEY_HEADER.to_string(), CLIENT_KEY.to_string()),
+        ]))));
+    scheduler
+        .get_known_properties(INSTANCE_NAME)
+        .with_context(client.clone())
+        .await?;
+    let mut execute_stream = front
+        .execute(Request::new(ExecuteRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            digest_function: digest_function::Value::Sha256.into(),
+            action_digest: Some(action_digest.into()),
+            ..Default::default()
+        }))
+        .with_context(client.clone())
+        .await?
+        .into_inner();
+    let started = execute_stream
+        .next()
+        .await
+        .expect("Execute streams the queued operation")?;
+    let mut wait_stream = front
+        .wait_execution(Request::new(WaitExecutionRequest {
+            name: started.name.clone(),
+        }))
+        .with_context(client)
+        .await?
+        .into_inner();
+    wait_stream
+        .next()
+        .await
+        .expect("WaitExecution streams the same operation")?;
+    drop(std::fs::remove_file(&key_file));
+
+    let seen = upstream.seen.lock();
+    assert_eq!(
+        seen.iter().map(|call| call.rpc).collect::<Vec<_>>(),
+        ["get_capabilities", "add_action", "filter_operations"]
+    );
+    for call in seen.iter() {
+        assert_eq!(
+            call.buildbuddy_key.as_deref(),
+            Some(FIXTURE_KEY),
+            "{call:?}"
+        );
+        assert_eq!(call.authorization.as_deref(), Some(TOKEN), "{call:?}");
+    }
+    Ok(())
+}
+
 /// TRA-2102: when the upstream scheduler goes away mid-operation, the client
 /// of the forwarding server is told `Unavailable`, which it retries, not
 /// `Internal`, which it does not.
@@ -440,6 +582,7 @@ async fn grpc_scheduler_reports_a_lost_upstream_as_unavailable() -> Result<(), E
         max_concurrent_requests: 0,
         connections_per_endpoint: 0,
         forward_headers: vec![],
+        header_files: HashMap::new(),
     })?);
     let front = make_execution_server(&store_manager, scheduler)?;
 
@@ -647,6 +790,7 @@ async fn grpc_scheduler_ends_the_client_stream_however_the_upstream_ends() -> Re
                 max_concurrent_requests: 0,
                 connections_per_endpoint: 0,
                 forward_headers: vec![],
+                header_files: HashMap::new(),
             })?);
             let front = make_execution_server(&store_manager, scheduler)?;
             let mut client_stream = if wait_execution {

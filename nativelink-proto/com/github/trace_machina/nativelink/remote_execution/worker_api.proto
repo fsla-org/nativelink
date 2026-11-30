@@ -81,7 +81,16 @@ message RunningOperations {
     /// operations appear.
     repeated OperationMemory memory = 2;
 
-    reserved 3; // NextId.
+    /// The operations among `operation_ids` whose command has not started:
+    /// the worker is still fetching their inputs. The scheduler counts an
+    /// action's `Action.timeout` from its command's start, as the worker
+    /// does, so each one listed refreshes its operation's last update; a
+    /// cold input fetch longer than the timeout is then no timeout. Absent
+    /// from workers that do not report, whose actions are timed from their
+    /// assignment.
+    repeated string fetching_operation_ids = 3;
+
+    reserved 4; // NextId.
 }
 
 /// One running operation's sampled memory.

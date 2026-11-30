@@ -598,6 +598,7 @@ pub async fn keepalive_peak_turns_a_lost_worker_into_an_escalation_test()
                     operation_id: operation_id.to_string(),
                     peak_memory_kb: 1_500,
                 }],
+                fetching_operation_ids: vec![],
             }),
         }))
         .await
@@ -621,6 +622,56 @@ pub async fn keepalive_peak_turns_a_lost_worker_into_an_escalation_test()
     );
     assert_eq!(loss.escalation.property, "memory_kb");
     assert_eq!(loss.escalation.value, 3_000, "twice the reported peak");
+    Ok(())
+}
+
+/// `Action.timeout` counts from the command's start: a keepalive naming an
+/// operation whose inputs the worker is still fetching refreshes that
+/// operation (a `KeepAlive` reaches the state manager, which moves its last
+/// update to now, the anchor of the scheduler's deadline); one whose command
+/// has started is left alone, its deadline running from that last refresh.
+#[nativelink_test]
+pub async fn keepalive_refreshes_the_operations_still_fetching_their_inputs_test()
+-> Result<(), Box<dyn core::error::Error>> {
+    let test_context = setup_api_server(BASE_WORKER_TIMEOUT_S, Box::new(static_now_fn)).await?;
+    let fetching = dispatch(&test_context, 21).await?;
+    let started = dispatch(&test_context, 22).await?;
+    let keep_alive = |fetching_operation_ids: Vec<String>, free_memory_kb: u64| {
+        Update::KeepAliveRequest(KeepAliveRequest {
+            load: Some(WorkerLoad { free_memory_kb }),
+            running_operations: Some(RunningOperations {
+                operation_ids: vec![fetching.to_string(), started.to_string()],
+                memory: vec![],
+                fetching_operation_ids,
+            }),
+        })
+    };
+    test_context
+        .worker_stream
+        .send(keep_alive(vec![fetching.to_string()], 1_111))
+        .await
+        .map_err(|e| make_err!(tonic::Code::Internal, "Error sending keepalive {e}"))?;
+    let (operation_id, worker_id, update) = test_context
+        .state_manager
+        .expect_update_operation(Ok(()))
+        .await;
+    assert_eq!(operation_id, fetching);
+    assert_eq!(worker_id, test_context.worker_id);
+    assert!(
+        matches!(update, UpdateOperationType::KeepAlive),
+        "expected a KeepAlive, got {update:?}"
+    );
+    summary_after_report(&test_context, 1_111).await;
+
+    // Both commands started: the next keepalive refreshes nothing. Had it
+    // sent an update the mock would hold it unanswered and the report below
+    // would never land.
+    test_context
+        .worker_stream
+        .send(keep_alive(vec![], 2_222))
+        .await
+        .map_err(|e| make_err!(tonic::Code::Internal, "Error sending keepalive {e}"))?;
+    summary_after_report(&test_context, 2_222).await;
     Ok(())
 }
 

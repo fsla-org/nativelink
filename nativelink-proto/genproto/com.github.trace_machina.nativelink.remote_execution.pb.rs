@@ -52,6 +52,15 @@ pub struct RunningOperations {
     /// / operations appear.
     #[prost(message, repeated, tag = "2")]
     pub memory: ::prost::alloc::vec::Vec<OperationMemory>,
+    /// / The operations among `operation_ids` whose command has not started:
+    /// / the worker is still fetching their inputs. The scheduler counts an
+    /// / action's `Action.timeout` from its command's start, as the worker
+    /// / does, so each one listed refreshes its operation's last update; a
+    /// / cold input fetch longer than the timeout is then no timeout. Absent
+    /// / from workers that do not report, whose actions are timed from their
+    /// / assignment.
+    #[prost(string, repeated, tag = "3")]
+    pub fetching_operation_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// / One running operation's sampled memory.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
