@@ -519,7 +519,11 @@ impl WorkerConnection {
                 let operation_id = OperationId::from(operation_id);
                 match self
                     .scheduler
-                    .update_action(&self.worker_id, &operation_id, UpdateOperationType::KeepAlive)
+                    .update_action(
+                        &self.worker_id,
+                        &operation_id,
+                        UpdateOperationType::KeepAlive,
+                    )
                     .await
                 {
                     // No longer this worker's: nothing to keep alive.

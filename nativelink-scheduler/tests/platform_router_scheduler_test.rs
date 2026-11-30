@@ -1212,7 +1212,12 @@ async fn a_placed_action_nobody_watches_any_more_lets_its_reservation_go() -> Re
             &done[0]["outcome"],
             &done[0]["retried"]
         ),
-        (&json!("MODAL"), &json!(0), &json!("cancelled"), &json!(false))
+        (
+            &json!("MODAL"),
+            &json!(0),
+            &json!("cancelled"),
+            &json!(false)
+        )
     );
     assert_eq!(done[0]["operation"], placer.of("place")[0]["operation"]);
     // A later lookup watches the attempt its child kept; its end was told.
@@ -1273,7 +1278,8 @@ async fn a_placed_action_that_ended_is_told_once() -> Result<(), Error> {
 /// `cancelled`: it was placed, so it holds a reservation.
 #[nativelink_test]
 async fn an_attempt_abandoned_while_it_is_added_is_told_cancelled() -> Result<(), Error> {
-    let silent: Arc<dyn KnownPlatformPropertyProvider> = Arc::new(SilentScheduler { name: "MODAL" });
+    let silent: Arc<dyn KnownPlatformPropertyProvider> =
+        Arc::new(SilentScheduler { name: "MODAL" });
     let cloud = RecordingScheduler::new("CLOUD", &[]);
     let cloud_child: Arc<dyn KnownPlatformPropertyProvider> = cloud.clone();
     let placer = FakePlacer::start(|request, _| {
@@ -1311,7 +1317,11 @@ async fn an_attempt_abandoned_while_it_is_added_is_told_cancelled() -> Result<()
     let done = dones(&placer, 1).await;
     assert_eq!(done.len(), 1, "{done:?}");
     assert_eq!(
-        (&done[0]["scheduler"], &done[0]["attempt"], &done[0]["outcome"]),
+        (
+            &done[0]["scheduler"],
+            &done[0]["attempt"],
+            &done[0]["outcome"]
+        ),
         (&json!("MODAL"), &json!(0), &json!("cancelled"))
     );
     Ok(())

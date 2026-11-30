@@ -1,0 +1,31 @@
+---
+# The fork's tests: the same `bazel test //...` agents run on the machine (the pinned Rust toolchains, the hermetic LLVM
+# toolchain, rustfmt and clippy as aspects), on every pull request and push to the fork's default branch.
+name: Fork test / Bazel
+
+on:
+  pull_request:
+  push:
+    branches: [fsla-routing]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: bazel test //...
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: >- # v6.0.2
+          actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Test
+        run: bazelisk test --keep_going //...

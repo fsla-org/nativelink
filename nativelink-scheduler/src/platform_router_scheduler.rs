@@ -18,9 +18,8 @@ use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -30,6 +29,7 @@ use lru::LruCache;
 use nativelink_config::schedulers::{PlacerSpec, PlatformRouteValue, PlatformRouterSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
+use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, OperationId,
 };
@@ -46,7 +46,6 @@ use tracing::{debug, info, warn};
 
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::platform_router_reach::{Reach, Survey};
-use nativelink_store::store_manager::StoreManager;
 
 /// Where a route sends an action: one child, or the placer's choice among
 /// several.
