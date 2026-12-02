@@ -75,6 +75,12 @@ impl Route {
     }
 }
 
+/// How long a `done` the placer refused to hear is retried, the first pause
+/// between tries, and the longest.
+const END_RETRY_FOR: Duration = Duration::from_secs(30);
+const END_RETRY_FIRST: Duration = Duration::from_millis(100);
+const END_RETRY_LONGEST: Duration = Duration::from_secs(2);
+
 /// The placer's client (`PlacerSpec`): one JSON line out, one back, per
 /// connection to its Unix socket.
 #[derive(Debug, Clone)]
@@ -117,10 +123,21 @@ impl Placer {
     /// One request and its answer, bounded by `timeout`: past it, or when
     /// the placer cannot be reached or answers no JSON object, `Unavailable`.
     async fn ask(&self, request: &Value) -> Result<serde_json::Map<String, Value>, Error> {
+        self.ask_once(request).await.map_err(|(error, _)| error)
+    }
+
+    /// `ask`, and with a failure whether it was the connect that failed (the
+    /// placer heard nothing, so the request may be sent again).
+    async fn ask_once(
+        &self,
+        request: &Value,
+    ) -> Result<serde_json::Map<String, Value>, (Error, bool)> {
+        let connected = core::sync::atomic::AtomicBool::new(false);
         let exchange = async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket)
                 .await
                 .map_err(|err| Error::from_std_err(Code::Unavailable, &err))?;
+            connected.store(true, Ordering::Relaxed);
             let mut line = serde_json::to_vec(request)
                 .map_err(|err| Error::from_std_err(Code::Internal, &err))?;
             line.push(b'\n');
@@ -141,20 +158,70 @@ impl Placer {
                 )),
             }
         };
-        match tokio::time::timeout(self.timeout, exchange).await {
+        let outcome = tokio::time::timeout(self.timeout, exchange).await;
+        let refused = !connected.load(Ordering::Relaxed);
+        match outcome {
             Ok(answer) => answer.map_err(|err| {
-                err.append(format!(
-                    "platform_router's placer at {}",
-                    self.socket.display()
-                ))
+                (
+                    err.append(format!(
+                        "platform_router's placer at {}",
+                        self.socket.display()
+                    )),
+                    refused,
+                )
             }),
-            Err(_) => Err(make_err!(
-                Code::Unavailable,
-                "platform_router's placer at {} did not answer within {} s",
-                self.socket.display(),
-                self.timeout.as_secs()
+            Err(_) => Err((
+                make_err!(
+                    Code::Unavailable,
+                    "platform_router's placer at {} did not answer within {} s",
+                    self.socket.display(),
+                    self.timeout.as_secs()
+                ),
+                refused,
             )),
         }
+    }
+
+    /// Tell the placer an attempt ended (`done`): the request goes once at
+    /// once; a connect the placer refused (its socket backlog full, or it is
+    /// restarting) is tried again with a growing pause for up to
+    /// `END_RETRY_FOR`, from a task of its own so the action's completion
+    /// never waits on it. A request that was sent is never sent again.
+    async fn tell_end(&self, request: Value, what: &'static str) {
+        let error = match self.ask_once(&request).await {
+            Ok(_) => return,
+            Err((error, false)) => {
+                warn!(?error, "{what}");
+                return;
+            }
+            Err((error, true)) => error,
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            warn!(?error, "{what}");
+            return;
+        }
+        let placer = self.clone();
+        background_spawn!("platform_router_end_retry", async move {
+            let started = Instant::now();
+            let mut pause = END_RETRY_FIRST;
+            let mut error = error;
+            loop {
+                if started.elapsed() + pause > END_RETRY_FOR {
+                    warn!(?error, "{what}, after retrying for {} s", END_RETRY_FOR.as_secs());
+                    return;
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(END_RETRY_LONGEST);
+                match placer.ask_once(&request).await {
+                    Ok(_) => return,
+                    Err((next, true)) => error = next,
+                    Err((next, false)) => {
+                        warn!(error = ?next, "{what}");
+                        return;
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -266,12 +333,12 @@ impl Drop for Unreported {
         }
         let done = core::mem::take(&mut self.done);
         background_spawn!("platform_router_add_abandoned", async move {
-            if let Err(error) = placer.ask(&done).await {
-                warn!(
-                    ?error,
-                    "platform_router could not tell the placer an abandoned attempt ended"
-                );
-            }
+            placer
+                .tell_end(
+                    done,
+                    "platform_router could not tell the placer an abandoned attempt ended",
+                )
+                .await;
         });
     }
 }
@@ -585,12 +652,12 @@ impl Shared {
             return;
         };
         let request = self.done_request(placement, child, attempt, outcome, result, error, retried);
-        if let Err(error) = placer.ask(&request).await {
-            warn!(
-                ?error,
-                "platform_router could not tell the placer how an attempt ended"
-            );
-        }
+        placer
+            .tell_end(
+                request,
+                "platform_router could not tell the placer how an attempt ended",
+            )
+            .await;
     }
 
     /// The placer's `done` request for an attempt's end.

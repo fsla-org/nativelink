@@ -688,8 +688,16 @@ impl FakePlacer {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        drop(std::fs::remove_file(&socket));
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        Self::start_at(&socket, answer)
+    }
+
+    /// A placer on `socket` (a stale file there is replaced).
+    fn start_at(
+        socket: &std::path::Path,
+        answer: impl Fn(&Value, usize) -> Value + Send + Sync + 'static,
+    ) -> Self {
+        drop(std::fs::remove_file(socket));
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let kept = requests.clone();
         background_spawn!("placement_test_1", async move {
@@ -1161,6 +1169,57 @@ async fn dones(placer: &FakePlacer, count: usize) -> Vec<Value> {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     placer.of("done")
+}
+
+/// A `done` the placer refuses to hear (its socket is not there, as when its
+/// backlog is full or it restarts) is sent again until it is heard, from a
+/// task of its own: the action's completion does not wait for it.
+#[nativelink_test]
+async fn a_done_the_placer_refused_is_told_again_when_it_is_back() -> Result<(), Error> {
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let answer = |request: &Value, _: usize| {
+        if request["op"] == "place" {
+            json!({"scheduler": "MODAL"})
+        } else {
+            json!({})
+        }
+    };
+    let placer = FakePlacer::start(answer);
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let mut result = router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    // The placer goes: connects are refused.
+    std::fs::remove_file(&placer.socket).unwrap();
+    modal.send(0, completed(0, None));
+    let started = std::time::Instant::now();
+    loop {
+        let (state, _) = result.changed().await?;
+        if matches!(state.stage, ActionStage::Completed(_)) {
+            break;
+        }
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the completion waited on the placer"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert_eq!(placer.of("done").len(), 0, "nobody was there to hear it");
+    // It is back: the done arrives, once.
+    let back = FakePlacer::start_at(std::path::Path::new(&placer.socket), answer);
+    let done = dones(&back, 1).await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0]["outcome"], json!("result"));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(back.of("done").len(), 1);
+    Ok(())
 }
 
 /// Amendment 7: an operation nobody watches any more (Bazel cancelled the
