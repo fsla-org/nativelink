@@ -817,7 +817,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                                 .map(str::to_string),
                                                         }
                                                     }
-                                                    other @ ErrorContext::None => other,
+                                                    other @ (ErrorContext::None | ErrorContext::MissingDigests { .. }) => other,
                                                 };
                                                 let action_result = ActionResult {
                                                     error: Some(

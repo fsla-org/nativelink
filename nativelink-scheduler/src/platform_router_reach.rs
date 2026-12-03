@@ -25,7 +25,7 @@ use std::time::Instant;
 use futures::stream::{self, StreamExt};
 use lru::LruCache;
 use nativelink_config::schedulers::ReachSpec;
-use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
+use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err, make_input_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::build::bazel::remote::execution::v2::{Command, Directory};
 use nativelink_store::ac_utils::get_and_decode_digest;
@@ -46,6 +46,11 @@ const COPY_CONCURRENCY: usize = 8;
 const VERIFIED_CAPACITY: usize = 100_000;
 /// Missing inputs named in a refusal.
 const NAMED_MISSES: usize = 5;
+/// A copy that ended short or on a transient failure (a store's fill that
+/// ended before it was complete, `DATA_LOSS`) is made again from the start
+/// this many times in all, after `COPY_RETRY_PAUSE` doubled each time.
+const COPY_ATTEMPTS: u32 = 3;
+const COPY_RETRY_PAUSE: Duration = Duration::from_millis(200);
 /// Copied blobs named in the log line of one action (more are counted only).
 const NAMED_COPIES: usize = 20;
 
@@ -378,6 +383,48 @@ impl Reach {
         Ok(digest.size_bytes())
     }
 
+    /// `copy`, made again from the start where it ended short or on a
+    /// failure that may pass (T380: "Expected 437 upload bytes, received 443:
+    /// Slow store ended before the cache fill was complete", a blip of the
+    /// slow tier), up to `COPY_ATTEMPTS` times; a blob that is not there or a
+    /// request that is wrong is not made again.
+    async fn copy_retrying(&self, digest: DigestInfo, target: &Named) -> Result<u64, Error> {
+        let mut pause = COPY_RETRY_PAUSE;
+        let mut attempt = 1;
+        loop {
+            match self.copy(digest, target).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if attempt < COPY_ATTEMPTS && Self::copy_may_pass(&error) => {
+                    warn!(
+                        %digest,
+                        store = target.name,
+                        attempt,
+                        ?error,
+                        "platform_router reach: a copy failed; made again"
+                    );
+                    tokio::time::sleep(pause).await;
+                    pause *= 2;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Whether a failed copy may succeed made again.
+    const fn copy_may_pass(error: &Error) -> bool {
+        matches!(
+            error.code,
+            Code::DataLoss
+                | Code::Internal
+                | Code::Unavailable
+                | Code::DeadlineExceeded
+                | Code::Aborted
+                | Code::Unknown
+                | Code::ResourceExhausted
+        )
+    }
+
     /// One blob into the first store of `copy_to` that is up and takes it.
     async fn copy_in(&self, digest: DigestInfo, copy_to: &[Named]) -> Result<(String, u64), Error> {
         let mut why = Vec::new();
@@ -386,7 +433,7 @@ impl Reach {
                 why.push(format!("'{}' is down", target.name));
                 continue;
             }
-            match self.copy(digest, target).await {
+            match self.copy_retrying(digest, target).await {
                 Ok(bytes) => return Ok((target.name.clone(), bytes)),
                 Err(error) => why.push(error.message_string()),
             }
@@ -550,6 +597,11 @@ impl Reach {
                 missing = misses.len(),
                 "platform_router reach: inputs are in no store that is up"
             );
+            // THE CLIENT UPLOADS THEM AGAIN (T380): every missing input is a
+            // `MISSING` violation of the `FAILED_PRECONDITION` the client is
+            // told (`ErrorContext::MissingDigests`), which Bazel answers by
+            // uploading those blobs and retrying the action; with only a
+            // message it failed the build.
             return Err(make_err!(
                 Code::FailedPrecondition,
                 "{} inputs of action {} are in no store that is up, so '{child_name}' cannot read them: {}{}",
@@ -561,7 +613,23 @@ impl Reach {
                 } else {
                     ""
                 }
-            ));
+            )
+            .with_context(ErrorContext::MissingDigests {
+                digests: misses
+                    .iter()
+                    .map(|d| {
+                        (
+                            d.packed_hash().to_string(),
+                            i64::try_from(d.size_bytes()).unwrap_or(i64::MAX),
+                        )
+                    })
+                    .collect(),
+                digest_function: action_info
+                    .unique_qualifier
+                    .digest_function()
+                    .resource_name_segment()
+                    .map(str::to_string),
+            }));
         }
         let mut report = ReachReport {
             inputs: keys.len(),

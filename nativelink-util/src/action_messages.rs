@@ -887,12 +887,22 @@ impl From<&ActionStage> for execution_stage::Value {
 /// subject format `blobs/{digest_function/}{hash}/{size}` that Bazel
 /// auto-retries on (see [`missing_blob_subject`]).
 fn missing_blob_failed_precondition_status(err: &Error, subject: String) -> Status {
+    missing_blobs_failed_precondition_status(err, vec![subject])
+}
+
+/// As [`missing_blob_failed_precondition_status`], one `MISSING` violation
+/// for each subject (an action whose several inputs are missing: Bazel
+/// uploads them all and retries once).
+fn missing_blobs_failed_precondition_status(err: &Error, subjects: Vec<String>) -> Status {
     let pf = PreconditionFailure {
-        violations: vec![precondition_failure::Violation {
-            r#type: common::VIOLATION_TYPE_MISSING.to_string(),
-            subject,
-            description: err.message_string(),
-        }],
+        violations: subjects
+            .into_iter()
+            .map(|subject| precondition_failure::Violation {
+                r#type: common::VIOLATION_TYPE_MISSING.to_string(),
+                subject,
+                description: err.message_string(),
+            })
+            .collect(),
     };
     let mut buf: Vec<u8> = Vec::with_capacity(pf.encoded_len());
     pf.encode(&mut buf)
@@ -948,6 +958,18 @@ pub fn to_execute_response(action_result: ActionResult) -> ExecuteResponse {
                 } => {
                     let subject = missing_blob_subject(digest_function.as_deref(), hash, *size);
                     missing_blob_failed_precondition_status(&err, subject)
+                }
+                ErrorContext::MissingDigests {
+                    digests,
+                    digest_function,
+                } => {
+                    let subjects = digests
+                        .iter()
+                        .map(|(hash, size)| {
+                            missing_blob_subject(digest_function.as_deref(), hash, *size)
+                        })
+                        .collect();
+                    missing_blobs_failed_precondition_status(&err, subjects)
                 }
                 ErrorContext::None => err.into(),
             })

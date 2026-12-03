@@ -32,7 +32,7 @@ use nativelink_config::schedulers::{
     ChildReachSpec, PlacerSpec, PlatformRoute, PlatformRouteValue, PlatformRouterSpec, ReachSpec,
 };
 use nativelink_config::stores::{FastSlowSpec, HealthSpec, MemorySpec, StoreDirection, StoreSpec};
-use nativelink_error::{Code, Error, make_err};
+use nativelink_error::{Code, Error, ErrorContext, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::build::bazel::remote::execution::v2::{
@@ -179,6 +179,85 @@ impl StoreDriver for Unreachable {
 }
 
 default_health_status_indicator!(Unreachable);
+
+// A tier whose first `failures` writes end short (DATA_LOSS), then holds
+// what it is given.
+#[derive(MetricsComponent)]
+struct Flaky {
+    inner: Store,
+    failures: Mutex<usize>,
+}
+
+impl Flaky {
+    fn new(inner: Store, failures: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            failures: Mutex::new(failures),
+        })
+    }
+}
+
+#[async_trait]
+impl StoreDriver for Flaky {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        {
+            let mut failures = self.failures.lock();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(make_err!(
+                    Code::DataLoss,
+                    "Expected 437 upload bytes, received 443 : Slow store ended before the cache fill was complete"
+                ));
+            }
+        }
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(Flaky);
 
 fn memory() -> Store {
     Store::new(MemoryStore::new(&MemorySpec::default()))
@@ -441,6 +520,39 @@ async fn an_input_in_no_store_refuses_the_action() -> Result<(), Error> {
         "{error:?}"
     );
     assert_eq!(cloud.added(), 0);
+    // T380: the client is told each missing input as a `MISSING` violation
+    // (the context the execution server turns into the PreconditionFailure
+    // Bazel uploads from), the hash and size of the digest.
+    assert_eq!(
+        error.context,
+        ErrorContext::MissingDigests {
+            digests: vec![(lost.packed_hash().to_string(), 1234)],
+            digest_function: None,
+        },
+        "{error:?}"
+    );
+    Ok(())
+}
+
+// A copy that ends short is made again (T380: "Slow store ended before the
+// cache fill was complete"): the input lands in the child's tier.
+#[nativelink_test]
+async fn a_copy_that_ended_short_is_made_again() -> Result<(), Error> {
+    let manager = StoreManager::new();
+    let (desk, bb) = (memory(), memory());
+    let flaky = Store::new(Flaky::new(bb.clone(), 2));
+    manager.add_store("DESK", desk.clone())?;
+    manager.add_store("BB", flaky)?;
+    manager.add_store("DOWN", down_tier("down"))?;
+    manager.add_store("SOURCE", union(&desk, &bb))?;
+    let wanted = put_blob(&desk, 10, 3000).await?;
+    let root = put_directory(&desk, 21, &[wanted], &[]).await?;
+    let info = action(&desk, 30, root, false).await?;
+    let (cloud, boxed) = (Child::new("CLOUD"), Child::new("BOX"));
+    let router = make_router(&spec(standard(), 300), &manager, &cloud, &boxed)?;
+    router.add_action(OperationId::default(), info).await?;
+    assert_eq!(cloud.added(), 1);
+    assert_eq!(held(&bb, &[wanted]).await?, vec![true]);
     Ok(())
 }
 

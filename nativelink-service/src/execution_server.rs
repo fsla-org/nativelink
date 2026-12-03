@@ -752,11 +752,43 @@ impl ExecutionServer {
             )
             .await?;
 
-        let action_listener = instance_info
+        let action_listener = match instance_info
             .scheduler
             .add_action(OperationId::default(), Arc::new(action_info))
             .await
-            .err_tip(|| "Failed to schedule task")?;
+        {
+            Ok(listener) => listener,
+            // Inputs the scheduler found in no store that is up (the router's
+            // presence rule): the client is told each one `MISSING`, so it
+            // uploads them again and retries the action, as for the blobs
+            // the pre-check above misses.
+            Err(error) if error.code == Code::FailedPrecondition => {
+                if let ErrorContext::MissingDigests { digests, .. } = &error.context {
+                    let missing: Vec<(DigestInfo, &'static str)> = digests
+                        .iter()
+                        .filter_map(|(hash, size)| {
+                            DigestInfo::try_new(hash, *size)
+                                .ok()
+                                .map(|d| (d, "Action input"))
+                        })
+                        .collect();
+                    if !missing.is_empty() {
+                        warn!(
+                            %digest,
+                            missing = missing.len(),
+                            "Execute: the scheduler found action inputs in no store that is up; returning FAILED_PRECONDITION with PreconditionFailure details so Bazel can re-upload"
+                        );
+                        return Ok(ExecuteOutcome::Reject(missing_blobs_failed_precondition(
+                            &missing,
+                            digest_function,
+                            &error.message_string(),
+                        )));
+                    }
+                }
+                return Err(error).err_tip(|| "Failed to schedule task")?;
+            }
+            Err(error) => return Err(error).err_tip(|| "Failed to schedule task")?,
+        };
 
         Ok(ExecuteOutcome::Stream(Self::to_execute_stream(
             &NativelinkOperationId::new(

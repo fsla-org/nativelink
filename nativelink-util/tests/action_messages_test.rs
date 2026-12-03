@@ -294,3 +294,52 @@ fn blake3_missing_blob_subject_names_the_digest_function() {
         "the digest function must be read back from the subject",
     );
 }
+
+/// T380: an action refused for several inputs in no store that is up tells
+/// the client each one `MISSING`, so it uploads them all and retries.
+#[nativelink_test]
+fn several_missing_digests_are_each_a_violation() {
+    let (first, second) = (missing_digest(), DigestInfo::new([7; 32], 99));
+    let error = make_err!(
+        Code::FailedPrecondition,
+        "2 inputs are in no store that is up"
+    )
+    .with_context(ErrorContext::MissingDigests {
+        digests: [first, second]
+            .iter()
+            .map(|d| {
+                (
+                    d.packed_hash().to_string(),
+                    d.size_bytes().try_into().unwrap(),
+                )
+            })
+            .collect(),
+        digest_function: Some("blake3".to_string()),
+    });
+    let resp = to_execute_response(action_result_with_error(Some(error)));
+    let status = resp.status.expect("status must be set");
+    assert_eq!(status.code, Code::FailedPrecondition as i32);
+    let failure = PreconditionFailure::decode(&*status.details[0].value)
+        .expect("the detail is a PreconditionFailure");
+    let subjects: Vec<&str> = failure
+        .violations
+        .iter()
+        .map(|v| v.subject.as_str())
+        .collect();
+    assert_eq!(
+        subjects,
+        vec![
+            format!(
+                "blobs/blake3/{}/{}",
+                first.packed_hash(),
+                first.size_bytes()
+            ),
+            format!(
+                "blobs/blake3/{}/{}",
+                second.packed_hash(),
+                second.size_bytes()
+            ),
+        ]
+    );
+    assert!(failure.violations.iter().all(|v| v.r#type == "MISSING"));
+}

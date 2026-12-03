@@ -79,6 +79,16 @@ pub enum ErrorContext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         digest_function: Option<String>,
     },
+    /// The error refers to several CAS blobs that could not be located
+    /// (the router's presence rule: inputs of an action in no store that
+    /// is up). Each `(hash, size)` is a digest the client should upload
+    /// again, as one `MISSING` violation each; `digest_function` is as
+    /// in [`ErrorContext::MissingDigest`].
+    MissingDigests {
+        digests: Vec<(String, i64)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest_function: Option<String>,
+    },
 }
 
 /// The `REv2` subject of a `MISSING` `PreconditionFailure` violation:
