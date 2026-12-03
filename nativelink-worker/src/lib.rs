@@ -24,5 +24,6 @@ pub mod process_table;
 pub mod qos;
 pub mod reaper;
 pub mod running_actions_manager;
+pub mod upload_retry;
 pub mod worker_api_client_wrapper;
 pub mod worker_utils;

@@ -98,6 +98,7 @@ use crate::process_table::{
     read_process_cpu_ticks, read_process_memory_bound_kb, read_process_memory_kb, ticks_to_millis,
     worker_pgid,
 };
+use crate::upload_retry::{DEFAULT_UPLOAD_RETRY, retry_upload};
 
 /// For simplicity we use a fixed exit code for cases when our program is terminated
 /// due to a signal.
@@ -2372,15 +2373,36 @@ async fn upload_file(
             // are using the store driver function here.
             let store_key_for_upload = store_key.clone();
             let file_upload_start = std::time::Instant::now();
-            let upload_result = cas_store
-                .update_with_whole_file(
-                    store_key_for_upload,
-                    full_path.as_ref().into(),
-                    file,
-                    UploadSizeInfo::ExactSize(digest.size_bytes()),
-                )
-                .await
-                .map(|_slot| ());
+            // A transient failure uploads this file again from the worker's
+            // disk (the first try uses the open handle, each later try opens
+            // the file anew) instead of failing the action.
+            let first_file = Mutex::new(Some(file));
+            let upload_result = retry_upload("output file", DEFAULT_UPLOAD_RETRY, |_| {
+                let key = store_key_for_upload.clone();
+                let first = first_file.lock().take();
+                let cas_store = &cas_store;
+                let full_path = &full_path;
+                async move {
+                    let file = if let Some(file) = first {
+                        file
+                    } else {
+                        fs::open_file(full_path, 0, u64::MAX)
+                            .await
+                            .err_tip(|| format!("Could not reopen file {full_path:?}"))?
+                            .into_inner()
+                    };
+                    cas_store
+                        .update_with_whole_file(
+                            key,
+                            full_path.as_ref().into(),
+                            file,
+                            UploadSizeInfo::ExactSize(digest.size_bytes()),
+                        )
+                        .await
+                        .map(|_slot| ())
+                }
+            })
+            .await;
             trace!(
                 ?digest,
                 upload_elapsed_ms = file_upload_start.elapsed().as_millis(),
@@ -2913,10 +2935,11 @@ async fn upload_captured_output(
     match output {
         CapturedOutput::Memory(data) => {
             let digest = compute_buf_digest(&data, &mut hasher.hasher());
-            cas_store
-                .update_oneshot(digest, data)
-                .await
-                .err_tip(|| format!("Uploading {what}"))?;
+            retry_upload(what, DEFAULT_UPLOAD_RETRY, |_| {
+                cas_store.update_oneshot(digest, data.clone())
+            })
+            .await
+            .err_tip(|| format!("Uploading {what}"))?;
             Ok(digest)
         }
         CapturedOutput::Spilled { path, len, .. } => {
@@ -2928,15 +2951,33 @@ async fn upload_captured_output(
                 .digest_for_file(&path, file.into_inner(), Some(len))
                 .await
                 .err_tip(|| format!("Failed to hash {what} spill file {}", path.display()))?;
-            cas_store
-                .update_with_whole_file(
-                    digest,
-                    path.clone().into_os_string(),
-                    file,
-                    UploadSizeInfo::ExactSize(len),
-                )
-                .await
-                .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
+            let first_file = Mutex::new(Some(file));
+            retry_upload(what, DEFAULT_UPLOAD_RETRY, |_| {
+                let first = first_file.lock().take();
+                let path = &path;
+                async move {
+                    let file = match first {
+                        Some(file) => file,
+                        None => fs::open_file(path, 0, u64::MAX)
+                            .await
+                            .err_tip(|| {
+                                format!("Could not reopen {what} spill file {}", path.display())
+                            })?
+                            .into_inner(),
+                    };
+                    cas_store
+                        .update_with_whole_file(
+                            digest,
+                            path.clone().into_os_string(),
+                            file,
+                            UploadSizeInfo::ExactSize(len),
+                        )
+                        .await
+                        .map(|_| ())
+                }
+            })
+            .await
+            .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
             Ok(digest)
         }
     }
@@ -5457,11 +5498,12 @@ impl UploadActionResults {
                 results_cache_policy: None,
                 digest_function: hasher.proto_digest_func().into(),
             };
-            return grpc_store
-                .update_action_result(Request::new(update_action_request))
-                .await
-                .map(|_| ())
-                .err_tip(|| "Caching ActionResult");
+            return retry_upload("action result", DEFAULT_UPLOAD_RETRY, |_| {
+                grpc_store.update_action_result(Request::new(update_action_request.clone()))
+            })
+            .await
+            .map(|_| ())
+            .err_tip(|| "Caching ActionResult");
         }
 
         let mut store_data = BytesMut::with_capacity(ESTIMATED_DIGEST_SIZE);
@@ -5469,10 +5511,12 @@ impl UploadActionResults {
             .encode(&mut store_data)
             .err_tip(|| "Encoding ActionResult for caching")?;
 
-        ac_store
-            .update_oneshot(action_digest, store_data.split().freeze())
-            .await
-            .err_tip(|| "Caching ActionResult")
+        let store_data = store_data.split().freeze();
+        retry_upload("action result", DEFAULT_UPLOAD_RETRY, |_| {
+            ac_store.update_oneshot(action_digest, store_data.clone())
+        })
+        .await
+        .err_tip(|| "Caching ActionResult")
     }
 
     async fn upload_historical_results_with_message(

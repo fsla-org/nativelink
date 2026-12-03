@@ -24,6 +24,7 @@ rust_library(
         "src/qos.rs",
         "src/reaper.rs",
         "src/running_actions_manager.rs",
+        "src/upload_retry.rs",
         "src/worker_api_client_wrapper.rs",
         "src/worker_utils.rs",
     ] + select({
@@ -80,6 +81,7 @@ rust_test_suite(
         "tests/process_table_test.rs",
         "tests/reaper_test.rs",
         "tests/running_actions_manager_test.rs",
+        "tests/upload_retry_test.rs",
         "tests/worker_utils_test.rs",
     ],
     compile_data = [
