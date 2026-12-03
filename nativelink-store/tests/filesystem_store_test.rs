@@ -1868,11 +1868,11 @@ async fn executable_hardlink_source_created_once_and_readonly() -> Result<(), Er
     Ok(())
 }
 
-/// A store whose `.exec` directory cannot be cleared must still start and
-/// serve ordinary CAS reads. It must not, however, trust an executable variant
-/// left behind by an earlier process: that file may be stale or torn after an
-/// unclean shutdown, so the executable hardlink fast path stays disabled until
-/// the directory can be wiped on a later writable startup.
+/// A store whose `.exec` directory is not writable must still start and serve
+/// ordinary CAS reads. It must not, however, trust an executable variant left
+/// behind by an earlier process: a stale one could not be dropped (nor a new
+/// one made), so the executable hardlink fast path stays disabled until a
+/// later writable startup checks the directory.
 #[cfg(target_family = "unix")]
 #[nativelink_test]
 async fn read_only_executable_dir_preserves_cas_reads_without_reusing_variants() -> Result<(), Error>
@@ -1927,6 +1927,89 @@ async fn read_only_executable_dir_preserves_cas_reads_without_reusing_variants()
     let err = res.expect_err("a surviving executable variant must not be trusted");
     assert_eq!(err.code, Code::FailedPrecondition);
 
+    Ok(())
+}
+
+/// A restarted store keeps the executable variants a previous process made
+/// (same inode: nothing is copied again) when the blob is still indexed and
+/// the file is whole, and drops the rest: a variant of the wrong size, one
+/// whose blob the store no longer holds, a temp file of an interrupted
+/// creation, a name that is not a digest. A dropped variant is made again on
+/// its next use.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn restart_keeps_valid_executable_variants_and_drops_stale_ones() -> Result<(), Error> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const HASH3: &str = "0123456789abcdef000000000000000000030000000000000123456789abcdef";
+    let content_path = make_temp_path("content_path_restart_exec");
+    let spec = FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path_restart_exec"),
+        ..Default::default()
+    };
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let digest2 = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    let orphan = DigestInfo::try_new(HASH3, VALUE1.len())?;
+    let exec_dir = format!("{content_path}.exec/{DIGEST_FOLDER_V2}");
+    let variant1 = format!("{exec_dir}/{digest1}");
+    let variant2 = format!("{exec_dir}/{digest2}");
+    let orphan_variant = format!("{exec_dir}/{orphan}");
+    let temp_leftover = format!("{exec_dir}/{digest1}.tmp");
+    let junk = format!("{exec_dir}/not-a-digest");
+
+    let inode1 = {
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        store.update_oneshot(digest1, VALUE1.into()).await?;
+        store.update_oneshot(digest2, VALUE2.into()).await?;
+        store.get_executable_hardlink_source(&digest1).await?;
+        store.get_executable_hardlink_source(&digest2).await?;
+        fs::metadata(&variant1).await?.ino()
+    };
+
+    // digest2's variant torn short; a whole variant of a blob the store does
+    // not hold; a temp file and a stray name.
+    let make = |path: &str, data: &str| -> Result<(), Error> {
+        std::fs::write(path, data)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))?;
+        Ok(())
+    };
+    std::fs::remove_file(&variant2)?;
+    make(&variant2, "98765")?;
+    make(&orphan_variant, VALUE1)?;
+    make(&temp_leftover, VALUE1)?;
+    make(&junk, VALUE1)?;
+
+    let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    assert_eq!(
+        fs::metadata(&variant1).await?.ino(),
+        inode1,
+        "a whole variant of an indexed blob must be kept, not made again"
+    );
+    for (path, what) in [
+        (&variant2, "a variant of the wrong size"),
+        (&orphan_variant, "a variant whose blob is not indexed"),
+        (&temp_leftover, "a temp file"),
+        (&junk, "a name that is not a digest"),
+    ] {
+        assert!(
+            std::fs::symlink_metadata(path).is_err(),
+            "{what} must be dropped at startup"
+        );
+    }
+
+    let source1 = store.get_executable_hardlink_source(&digest1).await?;
+    assert_eq!(source1, OsString::from(&variant1));
+    assert_eq!(fs::metadata(&source1).await?.ino(), inode1);
+
+    let source2 = store.get_executable_hardlink_source(&digest2).await?;
+    let meta2 = fs::metadata(&source2).await?;
+    assert_eq!(meta2.mode() & 0o777, 0o555);
+    assert_eq!(
+        read_file_contents(source2.as_os_str()).await?,
+        VALUE2.as_bytes(),
+        "a dropped variant must be made again from its blob"
+    );
     Ok(())
 }
 

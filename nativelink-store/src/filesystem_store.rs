@@ -81,9 +81,12 @@ enum Version {
 /// **executable** (0o555) variants of CAS blobs (see
 /// [`FilesystemStore::get_executable_hardlink_source`]). It is a sibling of
 /// `content_path` rather than a child so the normal content/temp scan and prune
-/// logic never touches it. Cleared on writable startup; entries are
-/// regenerable. If the wipe is blocked by a read-only filesystem, executable
-/// variants are disabled so surviving files are never trusted.
+/// logic never touches it. Kept across restarts: at a writable startup each
+/// variant is checked against the store's index and the size its name states
+/// (see [`keep_valid_executable_variants`]) and the rest are dropped, so a
+/// restarted worker hardlinks its executable inputs again instead of copying
+/// every one. If the directory is not writable, executable variants are
+/// disabled so surviving files are never trusted.
 #[cfg(unix)]
 const EXECUTABLE_DIR_SUFFIX: &str = ".exec";
 
@@ -690,40 +693,197 @@ impl FlushCoalescer {
 }
 
 #[cfg(unix)]
-async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
-    fn is_non_writable_error(err: &std::io::Error) -> bool {
-        matches!(
-            err.kind(),
-            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-        )
-    }
+fn is_non_writable_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
 
-    let executable_dir = format!("{content_path}{EXECUTABLE_DIR_SUFFIX}");
-    let executable_digest_dir = format!("{executable_dir}/{DIGEST_FOLDER_V2}");
-    spawn_blocking!("filesystem_store_prepare_executable_dir", move || {
-        match std::fs::remove_dir_all(&executable_dir) {
+/// Creates the executable-variant directory and reports whether it is
+/// writable (a probe file is created and removed in it). A directory that is
+/// not writable disables executable variants: stale ones could not be dropped
+/// and new ones could not be made.
+#[cfg(unix)]
+async fn ensure_executable_dir(content_path: &str) -> Result<bool, Error> {
+    let executable_digest_dir = format!("{content_path}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}");
+    spawn_blocking!("filesystem_store_ensure_executable_dir", move || {
+        match std::fs::create_dir_all(&executable_digest_dir) {
             Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            // A read-only cache must remain available for ordinary reads. Do
-            // not reuse the directory, though: a surviving executable variant
-            // may be stale or torn after an unclean shutdown.
             Err(err) if is_non_writable_error(&err) => return Ok(false),
             Err(err) => {
-                return Err(Error::from(err)
-                    .append(format!("Failed to clear executable dir {executable_dir}")));
+                return Err(Error::from(err).append(format!(
+                    "Failed to create executable dir {executable_digest_dir}"
+                )));
             }
         }
-
-        match std::fs::create_dir_all(&executable_digest_dir) {
+        let probe = format!("{executable_digest_dir}/.writable-probe");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&probe)
+        {
+            Ok(file) => drop(file),
+            Err(err) if is_non_writable_error(&err) => return Ok(false),
+            Err(err) => {
+                return Err(Error::from(err).append(format!(
+                    "Failed to probe executable dir {executable_digest_dir}"
+                )));
+            }
+        }
+        match std::fs::remove_file(&probe) {
             Ok(()) => Ok(true),
             Err(err) if is_non_writable_error(&err) => Ok(false),
-            Err(err) => Err(Error::from(err).append(format!(
-                "Failed to create executable dir {executable_digest_dir}"
-            ))),
+            Err(err) => Err(Error::from(err)
+                .append(format!("Failed to remove probe in {executable_digest_dir}"))),
         }
     })
     .await
     .err_tip(|| "Failed to join executable-dir preparation task")?
+}
+
+/// A scan of the executable directory: the variants whose name, kind, mode
+/// and length are whole (with their digests), and the paths to drop.
+#[cfg(unix)]
+type VariantScan = (Vec<(OsString, DigestInfo)>, Vec<OsString>);
+
+/// The digest an executable variant's file name states (`<hash>-<size>`), if
+/// it is one; a temp file (`<digest>.tmp`) or anything else is not.
+#[cfg(unix)]
+fn variant_digest(name: &OsStr) -> Option<DigestInfo> {
+    let (hash, size) = name.to_str()?.rsplit_once('-')?;
+    DigestInfo::try_new(hash, size.parse::<u64>().ok()?).ok()
+}
+
+/// Keeps the executable variants a previous process left whose blob is still
+/// in the store and whose file is whole, and drops the rest; returns whether
+/// executable variants can be used (false if a stale one could not be
+/// dropped).
+///
+/// A variant is kept when its name is a digest, it is a regular `0o555` file
+/// whose length is the size its digest states, and the store indexed that
+/// digest's blob at this startup. Content-addressed and published only after
+/// its data was flushed (see `create_executable_variant`), such a variant is
+/// the blob's bytes by construction. Everything else is removed: temp files of
+/// an interrupted creation, variants of blobs evicted or lost (including those
+/// evicted by this startup's own index trim, which runs before the eviction
+/// callback is registered), files of the wrong size or mode. The kept set
+/// stays bounded as before: a variant lives only as long as its blob is
+/// indexed (`ExecutableVariantRemover`), so the directory holds at most one
+/// copy of each indexed blob.
+#[cfg(unix)]
+async fn keep_valid_executable_variants<Fe: FileEntry>(
+    evicting_map: &FsEvictingMap<'static, Fe>,
+    content_path: &str,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let executable_digest_dir = format!("{content_path}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}");
+    let dir = executable_digest_dir.clone();
+    let scanned = spawn_blocking!(
+        "filesystem_store_scan_executable_dir",
+        move || -> Result<VariantScan, std::io::Error> {
+            let mut candidates = Vec::new();
+            let mut stale = Vec::new();
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path().into_os_string();
+                let whole = variant_digest(&entry.file_name()).filter(|digest| {
+                    entry.metadata().is_ok_and(|meta| {
+                        meta.file_type().is_file()
+                            && meta.len() == digest.size_bytes()
+                            && meta.permissions().mode() & 0o777 == 0o555
+                    })
+                });
+                match whole {
+                    Some(digest) => candidates.push((path, digest)),
+                    None => stale.push(path),
+                }
+            }
+            Ok((candidates, stale))
+        }
+    )
+    .await;
+    let (candidates, mut stale) = match scanned {
+        Ok(Ok(scanned)) => scanned,
+        Ok(Err(err)) => {
+            warn!(
+                %executable_digest_dir,
+                ?err,
+                "Could not read the executable dir; executable variants disabled"
+            );
+            return false;
+        }
+        Err(err) => {
+            warn!(
+                ?err,
+                "Executable dir scan task failed; executable variants disabled"
+            );
+            return false;
+        }
+    };
+
+    let mut indexed = vec![None; candidates.len()];
+    if !candidates.is_empty() {
+        let keys: Vec<StoreKey<'static>> = candidates
+            .iter()
+            .map(|(_, digest)| StoreKey::Digest(*digest))
+            .collect();
+        evicting_map
+            .sizes_for_keys(keys.iter(), &mut indexed, true /* peek */)
+            .await;
+    }
+    let mut kept = 0usize;
+    for ((path, _), size) in candidates.into_iter().zip(indexed) {
+        if size.is_some() {
+            kept += 1;
+        } else {
+            stale.push(path);
+        }
+    }
+
+    let dropped = stale.len();
+    let removed = spawn_blocking!(
+        "filesystem_store_drop_stale_executable_variants",
+        move || -> Result<(), (OsString, std::io::Error)> {
+            for path in stale {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err((path, err)),
+                }
+            }
+            Ok(())
+        }
+    )
+    .await;
+    match removed {
+        Ok(Ok(())) => {
+            info!(
+                %executable_digest_dir,
+                kept,
+                dropped,
+                "Executable variants kept from the previous run"
+            );
+            true
+        }
+        Ok(Err((path, err))) => {
+            warn!(
+                ?path,
+                ?err,
+                "Could not drop a stale executable variant; executable variants disabled"
+            );
+            false
+        }
+        Err(err) => {
+            warn!(
+                ?err,
+                "Executable variant cleanup task failed; executable variants disabled"
+            );
+            false
+        }
+    }
 }
 
 impl LenEntry for FileEntryImpl {
@@ -1365,8 +1525,8 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// get/insert/remove the per-digest async lock — never across I/O.
     #[cfg(unix)]
     executable_locks: std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>,
-    /// False when the startup wipe could not safely remove old executable
-    /// variants from a read-only filesystem. Ordinary CAS reads remain
+    /// False when the executable directory is not writable or a stale
+    /// variant could not be dropped at startup. Ordinary CAS reads remain
     /// available, but executable hardlink sources must not reuse stale files.
     #[cfg(unix)]
     executable_variants_enabled: bool,
@@ -1412,33 +1572,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
         // Executable-variant directory: a sibling of `content_path` holding
         // per-digest 0o555 copies used as hardlink sources for executable
-        // inputs (see `get_executable_hardlink_source`). Cleared on writable
-        // startup — the variants are regenerable and we never want a stale one
-        // to leak across runs. If a read-only filesystem prevents the wipe,
-        // ordinary CAS reads remain enabled but executable variants do not.
-        // Unix-only: the executable bit (and the ETXTBSY race it guards
-        // against) does not apply on Windows.
+        // inputs (see `get_executable_hardlink_source`). Kept across restarts:
+        // once the index below is built, each surviving variant is checked
+        // against it and the rest dropped (`keep_valid_executable_variants`).
+        // If the directory is not writable, ordinary CAS reads remain enabled
+        // but executable variants do not. Unix-only: the executable bit (and
+        // the ETXTBSY race it guards against) does not apply on Windows.
         #[cfg(unix)]
-        let executable_variants_enabled = {
-            let enabled = prepare_executable_dir(&spec.content_path).await?;
-            if !enabled {
-                warn!(
-                    executable_dir = %format!("{}{EXECUTABLE_DIR_SUFFIX}", spec.content_path),
-                    "Executable directory is not writable; serving CAS reads with executable variants disabled"
-                );
-            }
-            if enabled {
-                // Only register cleanup when executable variants are enabled.
-                // Otherwise surviving variants are deliberately quarantined,
-                // and repeated deletion warnings would obscure the fallback.
-                evicting_map.add_remove_callback(RemoveCallbackHolder::new(Arc::new(
-                    ExecutableVariantRemover {
-                        content_path: spec.content_path.clone(),
-                    },
-                )));
-            }
-            enabled
-        };
+        let executable_dir_writable = ensure_executable_dir(&spec.content_path).await?;
 
         let shared_context = Arc::new(SharedContext {
             active_drop_spawns: AtomicU64::new(0),
@@ -1461,6 +1602,26 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         )
         .await?;
         prune_temp_path(&shared_context.temp_path).await?;
+
+        #[cfg(unix)]
+        let executable_variants_enabled = executable_dir_writable
+            && keep_valid_executable_variants(evicting_map.as_ref(), &spec.content_path).await;
+        #[cfg(unix)]
+        if executable_variants_enabled {
+            // Only register cleanup when executable variants are enabled.
+            // Otherwise surviving variants are deliberately quarantined, and
+            // repeated deletion warnings would obscure the fallback.
+            evicting_map.add_remove_callback(RemoveCallbackHolder::new(Arc::new(
+                ExecutableVariantRemover {
+                    content_path: spec.content_path.clone(),
+                },
+            )));
+        } else {
+            warn!(
+                executable_dir = %format!("{}{EXECUTABLE_DIR_SUFFIX}", spec.content_path),
+                "Executable directory is not usable; serving CAS reads with executable variants disabled"
+            );
+        }
 
         let read_buffer_size = if spec.read_buffer_size == 0 {
             DEFAULT_BUFF_SIZE
@@ -1663,7 +1824,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         if !self.executable_variants_enabled {
             return Err(make_err!(
                 Code::FailedPrecondition,
-                "Executable hardlink sources are disabled because the startup wipe could not safely clear the read-only executable directory"
+                "Executable hardlink sources are disabled because the executable directory is not writable or a stale variant could not be dropped at startup"
             ));
         }
         let variant_path = self.executable_variant_path(digest);
@@ -1783,33 +1944,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                             "executable-variant chmod 0o555 failed: {e:?}"
                         )
                     })?;
-                // Belt-and-suspenders flush before publish. The `.exec`
-                // directory is cleared before executable variants are enabled,
-                // so durability is not needed across process restarts. The
-                // flush still ensures a published variant is complete for the
-                // current process. Non-macOS keeps the prior `sync_all`
-                // behavior; macOS uses plain `fsync(2)` (data handed to the
-                // device, no multi-ms `F_FULLFSYNC` device-cache drain), which
-                // covers kernel panics — the next writable startup wipe covers
-                // power loss.
+                // Flush before publish: the variant is kept across restarts
+                // (`keep_valid_executable_variants` trusts a published one
+                // whose length matches its digest), so its data must be on
+                // the device before the rename makes it visible. `sync_all`
+                // (on macOS `F_FULLFSYNC`), paid once per digest for the
+                // life of the store.
                 let f = std::fs::File::open(&temp_owned)
                     .map_err(|e| make_err!(Code::Internal, "executable-variant reopen: {e:?}"))?;
-                #[cfg(target_os = "macos")]
-                let flush_result = {
-                    use std::os::fd::AsRawFd;
-                    loop {
-                        if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
-                            break Ok(());
-                        }
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() != std::io::ErrorKind::Interrupted {
-                            break Err(err);
-                        }
-                    }
-                };
-                #[cfg(not(target_os = "macos"))]
-                let flush_result = f.sync_all();
-                flush_result
+                f.sync_all()
                     .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
                 drop(f);
                 rename_fn(temp_owned.as_os_str(), variant_owned.as_os_str()).map_err(|e| {

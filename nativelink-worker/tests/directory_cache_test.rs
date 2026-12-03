@@ -1373,10 +1373,13 @@ async fn damaged_cache_entry_recovers() -> Result<(), Error> {
             .await?
     );
 
-    // Damage: delete every entry tree on disk while the map still holds it.
+    // Damage: delete every entry tree on disk while the map still holds it
+    // (each entry's `<digest>.entry` record is a file beside its tree).
     let mut dir = tokio::fs::read_dir(&cache_root).await?;
     while let Some(entry) = dir.next_entry().await? {
-        tokio::fs::remove_dir_all(entry.path()).await?;
+        if entry.file_type().await?.is_dir() {
+            tokio::fs::remove_dir_all(entry.path()).await?;
+        }
     }
 
     // Recovery: the hit path fails to hardlink, invalidates the dead

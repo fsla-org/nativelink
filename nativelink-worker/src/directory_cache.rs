@@ -16,6 +16,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -69,6 +70,17 @@ const TEMP_PREFIX: &str = ".tmp-";
 
 /// Prefix for eviction tombstones awaiting background deletion.
 const TOMBSTONE_PREFIX: &str = ".del-";
+
+/// Suffix of an entry's record, `cache_root/<digest>.entry`: the entry's
+/// recorded size, written once its tree is published and removed before the
+/// tree is evicted, so a record on disk means a whole published tree. A
+/// restarted cache keeps the entries that have one (see
+/// [`DirectoryCache::restore_cache_root`]).
+const ENTRY_RECORD_SUFFIX: &str = ".entry";
+
+/// Concurrency of the startup check of kept entries (proto reads and one
+/// `stat` per file of each entry's own level).
+const RESTORE_CONCURRENCY: usize = 64;
 
 /// Name of the file the `experimental_clone_executables` startup probe
 /// clones into `cache_root`. Removed by the probe itself; a leftover from a
@@ -131,6 +143,90 @@ fn acquire_digest(lease: Option<&dyn DigestLease>, digest: &DigestInfo) {
     if let Some(lease) = lease {
         lease.acquire(digest);
     }
+}
+
+/// The digest a cache-root name states (`<hash>-<size>`), if it is one.
+fn entry_digest(name: &str) -> Option<DigestInfo> {
+    let (hash, size) = name.rsplit_once('-')?;
+    DigestInfo::try_new(hash, size.parse::<u64>().ok()?).ok()
+}
+
+/// The record beside the cache-root child at `path` (see
+/// [`ENTRY_RECORD_SUFFIX`]).
+fn entry_record_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(OsString::from).unwrap_or_default();
+    name.push(ENTRY_RECORD_SUFFIX);
+    path.with_file_name(name)
+}
+
+/// Checks a kept entry's own level against its `Directory`: each file there
+/// with its digest's size (and an execute bit when executable and not
+/// empty), each subdirectory a directory, each symlink's target, and nothing
+/// else in it.
+fn check_entry_level(
+    path: &Path,
+    files: &[(String, u64, bool)],
+    dirs: &[String],
+    links: &[(String, String)],
+) -> Result<(), Error> {
+    let present = std::fs::read_dir(path)
+        .err_tip(|| format!("Listing {}", path.display()))?
+        .count();
+    let expected = files.len() + dirs.len() + links.len();
+    if present != expected {
+        return Err(make_err!(
+            Code::DataLoss,
+            "{} holds {present} names, its Directory {expected}",
+            path.display()
+        ));
+    }
+    for (name, size, executable) in files {
+        let meta = std::fs::symlink_metadata(path.join(name))
+            .err_tip(|| format!("{name} in {}", path.display()))?;
+        if !meta.file_type().is_file() || meta.len() != *size {
+            return Err(make_err!(
+                Code::DataLoss,
+                "{name} in {} is not a file of {size} bytes",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if *executable && *size > 0 && meta.permissions().mode() & 0o111 == 0 {
+                return Err(make_err!(
+                    Code::DataLoss,
+                    "{name} in {} lost its execute bit",
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+    }
+    for name in dirs {
+        let meta = std::fs::symlink_metadata(path.join(name))
+            .err_tip(|| format!("{name} in {}", path.display()))?;
+        if !meta.file_type().is_dir() {
+            return Err(make_err!(
+                Code::DataLoss,
+                "{name} in {} is not a directory",
+                path.display()
+            ));
+        }
+    }
+    for (name, target) in links {
+        let found = std::fs::read_link(path.join(name))
+            .err_tip(|| format!("{name} in {}", path.display()))?;
+        if found != Path::new(target) {
+            return Err(make_err!(
+                Code::DataLoss,
+                "{name} in {} points elsewhere",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Default for DirectoryCacheConfig {
@@ -262,6 +358,14 @@ pub struct DirectoryCache {
     clonefile_hits: AtomicU64,
     /// Count of materializations that used per-file `fs::hard_link`.
     hardlink_hits: AtomicU64,
+    /// Count of executable files materialized by hardlinking the
+    /// `FilesystemStore`'s single executable variant of the blob
+    /// (`get_executable_hardlink_source`) instead of a private copy. Always
+    /// zero on macOS, which clones or copies executables instead.
+    executable_variant_hits: AtomicU64,
+    /// Count of entries a previous process left that this cache kept at
+    /// startup (see [`Self::restore_cache_root`]).
+    kept_entries: AtomicU64,
     /// Whether executable files are cloned from the CAS blob instead of
     /// copied: `experimental_clone_executables` is set, the fast tier is a
     /// `FilesystemStore`, and the startup probe could clone from it into
@@ -380,6 +484,8 @@ impl DirectoryCache {
             fetch_permits: Semaphore::new(max_concurrent_fetches),
             clonefile_hits: AtomicU64::new(0),
             hardlink_hits: AtomicU64::new(0),
+            executable_variant_hits: AtomicU64::new(0),
+            kept_entries: AtomicU64::new(0),
             executable_clone_hits: AtomicU64::new(0),
             executable_clone_misses: AtomicU64::new(0),
             file_copy_hits: AtomicU64::new(0),
@@ -391,7 +497,7 @@ impl DirectoryCache {
             map_size_bytes: AtomicU64::new(0),
             last_summary_log: AtomicU64::new(0),
         };
-        cache.sweep_cache_root().await;
+        cache.restore_cache_root().await;
         Ok(cache)
     }
 
@@ -445,20 +551,56 @@ impl DirectoryCache {
         }
     }
 
-    /// Sweeps pre-existing content of `cache_root`. The in-memory map starts
-    /// empty, so anything already on disk is orphaned: entries from a
-    /// previous process (unusable — they are not in the map, and a partial
-    /// one would poison re-construction of its digest), plus stale temp
-    /// trees and tombstones. Each orphan is renamed to a tombstone
+    /// Keeps the entries a previous process published and sweeps the rest of
+    /// `cache_root`.
+    ///
+    /// An entry is kept when its name is a digest, its tree is a directory
+    /// with a record beside it (`<digest>.entry`, written only after the tree
+    /// was published and removed before it is evicted), and its own level
+    /// still matches its `Directory`: the proto (the entry's source blob) is
+    /// in the worker's fast store, and every file it names is there with the
+    /// size its digest states (executables with an execute bit), every
+    /// subdirectory a directory, every symlink pointing where it says, and
+    /// nothing else. The tree's files are hardlinks of the store's blobs and
+    /// executable variants (or flushed copies), published by one atomic
+    /// rename, so a kept entry is the tree of its digest by construction.
+    ///
+    /// Everything else is an orphan: temp trees and tombstones of the
+    /// previous process, trees without a record (published by an older
+    /// binary or mid-eviction at a crash), records without a tree, and
+    /// entries that fail the check. Each orphan is renamed to a tombstone
     /// synchronously — after `new` returns, a fresh construction could
     /// otherwise publish to the very canonical path a detached deletion is
     /// about to remove — and the tombstones are deleted in the background.
-    async fn sweep_cache_root(&self) {
+    ///
+    /// The kept entries count against `max_entries` and `max_size_bytes` as
+    /// any entry does: their last use is their record's time (when they were
+    /// published), and when they exceed either bound the least recently
+    /// published are evicted at once.
+    async fn restore_cache_root(&self) {
         let mut orphans = Vec::new();
+        let mut records: HashMap<DigestInfo, PathBuf> = HashMap::new();
+        let mut trees = Vec::new();
         match fs::read_dir(&self.config.cache_root).await {
             Ok(mut dir) => loop {
                 match dir.next_entry().await {
-                    Ok(Some(entry)) => orphans.push(entry.path()),
+                    Ok(Some(entry)) => {
+                        let path = entry.path();
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if let Some(stem) = name.strip_suffix(ENTRY_RECORD_SUFFIX)
+                            && let Some(digest) = entry_digest(stem)
+                        {
+                            records.insert(digest, path);
+                            continue;
+                        }
+                        match entry_digest(&name) {
+                            Some(digest) if entry.file_type().await.is_ok_and(|t| t.is_dir()) => {
+                                trees.push((digest, path));
+                            }
+                            _ => orphans.push(path),
+                        }
+                    }
                     Ok(None) => break,
                     Err(e) => {
                         warn!(error = ?e, "Failed reading cache root during orphan sweep");
@@ -471,15 +613,163 @@ impl DirectoryCache {
                 return;
             }
         }
-        if orphans.is_empty() {
-            return;
+
+        let mut candidates = Vec::with_capacity(trees.len());
+        for (digest, path) in trees {
+            match records.remove(&digest) {
+                Some(record) => candidates.push((digest, path, record)),
+                None => orphans.push(path),
+            }
         }
-        debug!(
-            count = orphans.len(),
-            "Sweeping orphaned directory cache content"
-        );
-        let tombstones = self.tombstone_victims(orphans).await;
+        orphans.extend(records.into_values());
+
+        let checked: Vec<_> = futures::stream::iter(candidates.into_iter().map(
+            |(digest, path, record)| async move {
+                let result = self.check_kept_entry(&digest, &path, &record).await;
+                (digest, path, result)
+            },
+        ))
+        .buffer_unordered(RESTORE_CONCURRENCY)
+        .collect()
+        .await;
+        let mut kept = Vec::with_capacity(checked.len());
+        for (digest, path, result) in checked {
+            match result {
+                Ok((size, last_access)) => kept.push((digest, path, size, last_access)),
+                Err(e) => {
+                    debug!(?digest, error = ?e, "Dropping a directory cache entry left by a previous run");
+                    orphans.push(path);
+                }
+            }
+        }
+
+        let tombstones = {
+            let mut cache = self.cache.write().await;
+            for (digest, path, size, last_access) in kept {
+                cache.insert(
+                    digest,
+                    CachedDirectoryMetadata {
+                        path,
+                        size,
+                        last_access: AtomicU64::new(last_access),
+                        ref_count: Arc::new(AtomicUsize::new(0)),
+                    },
+                );
+                self.map_entries.fetch_add(1, Ordering::Relaxed);
+                self.map_size_bytes.fetch_add(size, Ordering::Relaxed);
+            }
+            orphans.extend(self.trim_to_bounds(&mut cache));
+            let kept_entries = cache.len() as u64;
+            self.kept_entries.store(kept_entries, Ordering::Relaxed);
+            info!(
+                kept_entries,
+                kept_size_bytes = self.map_size_bytes.load(Ordering::Relaxed),
+                dropped = orphans.len(),
+                "Directory cache entries kept from the previous run"
+            );
+            self.tombstone_victims(orphans).await
+        };
         Self::dispatch_evictions(tombstones);
+    }
+
+    /// Checks one entry a previous process left (see
+    /// [`Self::restore_cache_root`]) and returns its recorded size and the
+    /// record's time (unix nanos), or why it cannot be kept.
+    async fn check_kept_entry(
+        &self,
+        digest: &DigestInfo,
+        path: &Path,
+        record: &Path,
+    ) -> Result<(u64, u64), Error> {
+        let size: u64 = fs::read_to_string(record)
+            .await
+            .err_tip(|| "Reading the entry's record")?
+            .trim()
+            .parse()
+            .map_err(|e| make_err!(Code::DataLoss, "Unreadable entry record: {e:?}"))?;
+        let last_access = fs::metadata(record)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let directory: ProtoDirectory =
+            get_and_decode_digest(self.cas_store.fast_store(), (*digest).into())
+                .await
+                .err_tip(|| "The entry's Directory is not in the fast store")?;
+
+        let mut files = Vec::with_capacity(directory.files.len());
+        for file in &directory.files {
+            let file_digest =
+                DigestInfo::try_from(file.digest.clone().ok_or_else(|| {
+                    make_err!(Code::InvalidArgument, "File node missing digest")
+                })?)?;
+            files.push((
+                file.name.clone(),
+                file_digest.size_bytes(),
+                file.is_executable,
+            ));
+        }
+        let dirs: Vec<String> = directory
+            .directories
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
+        let links: Vec<(String, String)> = directory
+            .symlinks
+            .iter()
+            .map(|l| (l.name.clone(), l.target.clone()))
+            .collect();
+        let path = path.to_path_buf();
+        nativelink_util::spawn_blocking!("directory_cache_check_kept_entry", move || {
+            check_entry_level(&path, &files, &dirs, &links)
+        })
+        .await
+        .map_err(|e| make_err!(Code::Internal, "Entry check task failed: {e:?}"))??;
+        Ok((size, last_access))
+    }
+
+    /// Evicts least recently used unpinned entries until the map is within
+    /// `max_entries` and `max_size_bytes`, returning the evicted trees.
+    fn trim_to_bounds(
+        &self,
+        cache: &mut HashMap<DigestInfo, CachedDirectoryMetadata>,
+    ) -> Vec<PathBuf> {
+        let mut evicted = Vec::new();
+        let mut total: u64 = cache.values().map(|m| m.size).sum();
+        while cache.len() > self.config.max_entries
+            || (self.config.max_size_bytes > 0 && total > self.config.max_size_bytes)
+        {
+            let Some((size, path)) = Self::evict_lru(cache) else {
+                break;
+            };
+            total -= size;
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            self.map_entries.fetch_sub(1, Ordering::Relaxed);
+            self.map_size_bytes.fetch_sub(size, Ordering::Relaxed);
+            evicted.push(path);
+        }
+        evicted
+    }
+
+    /// Writes the record of a just-published entry (see
+    /// [`ENTRY_RECORD_SUFFIX`]): a temp file renamed into place, so a record
+    /// is whole or absent. A failure only costs keeping the entry across a
+    /// restart.
+    async fn write_entry_record(cache_path: &Path, size: u64) {
+        let record = entry_record_path(cache_path);
+        let mut temp = record.clone().into_os_string();
+        temp.push(".tmp");
+        let temp = PathBuf::from(temp);
+        let result = async {
+            fs::write(&temp, format!("{size}\n")).await?;
+            fs::rename(&temp, &record).await
+        }
+        .await;
+        if let Err(e) = result {
+            warn!(?record, error = ?e, "Failed to write directory cache entry record");
+            drop(fs::remove_file(&temp).await);
+        }
     }
 
     /// Acquires a permit from the cache-wide slow-fetch budget. Held only
@@ -512,6 +802,8 @@ impl DirectoryCache {
         info!(
             clonefile_hits = self.clonefile_hits.load(Ordering::Relaxed),
             hardlink_hits = self.hardlink_hits.load(Ordering::Relaxed),
+            executable_variant_hits = self.executable_variant_hits.load(Ordering::Relaxed),
+            kept_entries = self.kept_entries.load(Ordering::Relaxed),
             executable_clone_hits = self.executable_clone_hits.load(Ordering::Relaxed),
             executable_clone_misses = self.executable_clone_misses.load(Ordering::Relaxed),
             file_copy_hits = self.file_copy_hits.load(Ordering::Relaxed),
@@ -809,6 +1101,7 @@ impl DirectoryCache {
         // entry — we hold its construction lock and just re-checked), and
         // eviction renames trees to tombstones under the cache write lock
         // before deleting them.
+        drop(fs::remove_file(entry_record_path(&cache_path)).await);
         Self::remove_tree_best_effort(&cache_path).await;
         temp_guard.disarm();
         if let Err(e) = fs::rename(&temp_path, &cache_path).await {
@@ -816,6 +1109,9 @@ impl DirectoryCache {
             return Err(e)
                 .err_tip(|| format!("Failed to publish cache entry: {}", cache_path.display()));
         }
+        // The record follows the published tree, so a restarted cache keeps
+        // only whole trees (see `restore_cache_root`).
+        Self::write_entry_record(&cache_path, size).await;
 
         // Insert into the cache. The in-memory map mutation and the
         // metadata-cheap tombstone renames of evicted victims run under the
@@ -936,6 +1232,14 @@ impl DirectoryCache {
     async fn tombstone_victims(&self, victims: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut tombstones = Vec::with_capacity(victims.len());
         for path in victims {
+            // The record goes first: a crash between the two leaves a tree
+            // without a record, which the next startup sweeps, never a
+            // record whose tree is being deleted.
+            if let Err(e) = fs::remove_file(entry_record_path(&path)).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(?path, error = ?e, "Failed to remove directory cache entry record");
+            }
             let tombstone = self.allocate_scratch_path(TOMBSTONE_PREFIX);
             match fs::rename(&path, &tombstone).await {
                 Ok(()) => tombstones.push(tombstone),
@@ -1194,12 +1498,13 @@ impl DirectoryCache {
     ///
     /// This imposes two correctness rules, both handled here:
     ///  * Executable files (`FileNode.is_executable`) need the `+x` bit, which
-    ///    cannot be applied to a shared CAS inode. They are given their own
-    ///    private inode and then chmod'd — never hardlinked. That inode is
-    ///    a fetch+write copy, or, on macOS with
-    ///    `experimental_clone_executables`, an APFS `clonefile(2)` clone of
-    ///    the CAS blob (its own mode, copy-on-write data, nothing read or
-    ///    written) with the copy as the fallback whenever a clone fails.
+    ///    cannot be applied to a shared CAS inode. They are never hardlinked
+    ///    to the CAS blob: they hardlink the `FilesystemStore`'s executable
+    ///    variant of the blob (one `0o555` inode per digest, shared by every
+    ///    entry and action; `hardlink_executable_variant`; not on macOS), or,
+    ///    on macOS with `experimental_clone_executables`, are an APFS
+    ///    `clonefile(2)` clone of the CAS blob; a fetch+write copy chmod'd
+    ///    `0o555` is the fallback whenever neither works.
     ///  * If the blob is not locally hardlinkable (the fast tier is not a
     ///    `FilesystemStore`, or the blob is not present in it / was evicted),
     ///    fall back to fetch+write for that file rather than failing.
@@ -1244,8 +1549,9 @@ impl DirectoryCache {
             return Ok(());
         }
 
-        // Executable files need their own inode to carry the +x bit without
-        // mutating the shared CAS blob — clone or copy, never hardlink.
+        // Executable files need an inode of their own kind to carry the +x
+        // bit without mutating the shared CAS blob: the store's executable
+        // variant (hardlinked), a clone, or a copy — never the CAS blob.
         if file_node.is_executable {
             #[cfg(target_os = "macos")]
             if self.clone_executables
@@ -1285,6 +1591,32 @@ impl DirectoryCache {
                             ?file_path,
                             error = ?e,
                             "CAS blob not cloneable, copying instead"
+                        );
+                    }
+                }
+            }
+            // Not on macOS, which has `experimental_clone_executables` for
+            // this and keeps its clone-or-copy behavior.
+            #[cfg(not(target_os = "macos"))]
+            if let Some(filesystem_store) = &self.filesystem_store {
+                match self
+                    .hardlink_executable_variant(filesystem_store, &digest, &file_path)
+                    .await
+                {
+                    Ok(()) => {
+                        self.executable_variant_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    // Variants disabled (an unwritable executable dir), the
+                    // blob not in the filesystem tier, too many links to
+                    // the inode, ...: not fatal, the copy below builds the
+                    // same file. A failed `hard_link` leaves nothing behind.
+                    Err(e) => {
+                        trace!(
+                            ?digest,
+                            ?file_path,
+                            error = ?e,
+                            "Executable variant not linkable, copying instead"
                         );
                     }
                 }
@@ -1348,6 +1680,54 @@ impl DirectoryCache {
         .await
     }
 
+    /// Hardlinks the `FilesystemStore`'s executable variant of `digest` (its
+    /// one `0o555` copy of the blob, made once per digest, flushed and
+    /// renamed into place before it is ever linked, and kept across worker
+    /// restarts: `get_executable_hardlink_source`) into `file_path`. Every
+    /// action's and every entry's executable of one digest is then one
+    /// inode: nothing is read or written per file, and the shared `0o444`
+    /// CAS blob is never touched.
+    ///
+    /// The blob is populated into the fast tier first (the variant is made
+    /// from it). A variant removed between the lookup and the link (its blob
+    /// evicted) is looked up, and so made, once more.
+    #[cfg(not(target_os = "macos"))]
+    async fn hardlink_executable_variant(
+        &self,
+        filesystem_store: &FilesystemStore,
+        digest: &DigestInfo,
+        file_path: &Path,
+    ) -> Result<(), Error> {
+        {
+            let _permit = self.acquire_fetch_permit().await?;
+            self.cas_store
+                .populate_fast_store(StoreKey::Digest(*digest))
+                .await
+                .err_tip(|| format!("Failed to populate fast store for {digest}"))?;
+        }
+        let mut retried = false;
+        loop {
+            let source = filesystem_store
+                .get_executable_hardlink_source(digest)
+                .await
+                .err_tip(|| "Resolving the executable variant")?;
+            match fs::hard_link(&source, file_path).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !retried => {
+                    retried = true;
+                }
+                Err(e) => {
+                    return Err(e).err_tip(|| {
+                        format!(
+                            "Failed to hardlink executable variant into cache entry: {}",
+                            file_path.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+
     /// Runs `materialize` on the on-disk path of the `FilesystemStore` CAS
     /// blob for `digest`, for `hardlink_cas_blob` and
     /// `clone_cas_blob_executable` alike, so the eviction-race discipline
@@ -1367,7 +1747,7 @@ impl DirectoryCache {
     ) -> Result<T, Error>
     where
         Fut: Future<Output = Result<T, Error>> + Send,
-        F: FnOnce(std::ffi::OsString) -> Fut + Send,
+        F: FnOnce(OsString) -> Fut + Send,
     {
         {
             let _permit = self.acquire_fetch_permit().await?;
@@ -1444,9 +1824,22 @@ impl DirectoryCache {
                 .err_tip(|| format!("Failed to fetch file: {}", file_path.display()))?
         };
 
-        fs::write(file_path, data.as_ref())
-            .await
-            .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
+        // Flushed: a cache entry is kept across worker restarts (see
+        // `restore_cache_root`), so its files must be whole after a crash.
+        // Only the fallback path copies; hardlinks share already-flushed
+        // store files.
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut file = fs::File::create(file_path)
+                .await
+                .err_tip(|| format!("Failed to create file: {}", file_path.display()))?;
+            file.write_all(data.as_ref())
+                .await
+                .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
+            file.sync_all()
+                .await
+                .err_tip(|| format!("Failed to flush file: {}", file_path.display()))?;
+        }
 
         #[cfg(unix)]
         {
@@ -1704,6 +2097,8 @@ impl DirectoryCache {
             in_use_entries: in_use,
             clonefile_hits: self.clonefile_hits.load(Ordering::Relaxed),
             hardlink_hits: self.hardlink_hits.load(Ordering::Relaxed),
+            executable_variant_hits: self.executable_variant_hits.load(Ordering::Relaxed),
+            kept_entries: self.kept_entries.load(Ordering::Relaxed),
             executable_clone_hits: self.executable_clone_hits.load(Ordering::Relaxed),
             executable_clone_misses: self.executable_clone_misses.load(Ordering::Relaxed),
             file_copy_hits: self.file_copy_hits.load(Ordering::Relaxed),
@@ -1732,6 +2127,18 @@ impl MetricsComponent for DirectoryCache {
             &self.hardlink_hits,
             MetricKind::Counter,
             "Materializations that used per-file hardlinks"
+        );
+        publish!(
+            "executable_variant_hits",
+            &self.executable_variant_hits,
+            MetricKind::Counter,
+            "Executable files hardlinked from the filesystem store's executable variant"
+        );
+        publish!(
+            "kept_entries",
+            &self.kept_entries,
+            MetricKind::Counter,
+            "Entries a previous process left that were kept at startup"
         );
         publish!(
             "executable_clone_hits",
@@ -1795,6 +2202,11 @@ pub struct CacheStats {
     pub clonefile_hits: u64,
     /// Materializations that used per-file `fs::hard_link`.
     pub hardlink_hits: u64,
+    /// Executable files hardlinked from the filesystem store's executable
+    /// variant of the blob.
+    pub executable_variant_hits: u64,
+    /// Entries a previous process left that were kept at startup.
+    pub kept_entries: u64,
     /// Executable files cloned from the CAS blob with APFS `clonefile(2)`
     /// (macOS).
     pub executable_clone_hits: u64,
@@ -1833,6 +2245,18 @@ mod tests {
     /// wires up. Returns the `FastSlowStore` plus the slow `Store` handle so
     /// tests can seed blobs/protos into the slow tier.
     async fn make_fast_slow_store(temp_dir: &TempDir) -> (Arc<FastSlowStore>, Store) {
+        let slow_store = MemoryStore::new(&MemorySpec::default());
+        let cas_store = make_fast_slow_store_over(temp_dir, slow_store.clone()).await;
+        (cas_store, Store::new(slow_store))
+    }
+
+    /// The worker's store shape over `temp_dir`'s filesystem tier and the
+    /// given slow tier: called again over the same `temp_dir` it is the store
+    /// of a restarted worker.
+    async fn make_fast_slow_store_over(
+        temp_dir: &TempDir,
+        slow_store: Arc<MemoryStore>,
+    ) -> Arc<FastSlowStore> {
         let fast_spec = FilesystemSpec {
             content_path: temp_dir
                 .path()
@@ -1847,13 +2271,11 @@ mod tests {
             eviction_policy: None,
             ..Default::default()
         };
-        let slow_spec = MemorySpec::default();
         let fast_store: Arc<FilesystemStore> = FilesystemStore::new(&fast_spec).await.unwrap();
-        let slow_store = MemoryStore::new(&slow_spec);
-        let cas_store = FastSlowStore::new(
+        FastSlowStore::new(
             &FastSlowSpec {
                 fast: StoreSpec::Filesystem(fast_spec),
-                slow: StoreSpec::Memory(slow_spec),
+                slow: StoreSpec::Memory(MemorySpec::default()),
                 fast_direction: StoreDirection::default(),
                 slow_direction: StoreDirection::default(),
                 bypass_dedup_threshold_bytes: 0,
@@ -1861,9 +2283,8 @@ mod tests {
                 leader_inactivity_timeout_s: 0,
             },
             Store::new(fast_store),
-            Store::new(slow_store.clone()),
-        );
-        (cas_store, Store::new(slow_store))
+            Store::new(slow_store),
+        )
     }
 
     /// Uploads `content` to `store` under a digest derived from `tag`, returns
@@ -2457,6 +2878,295 @@ mod tests {
             "CAS blob mode must be untouched by the executable's private chmod"
         );
 
+        Ok(())
+    }
+
+    /// Encodes `directory`, uploads it under `tag`, and returns its digest.
+    async fn upload_directory(store: &Store, tag: u8, directory: &ProtoDirectory) -> DigestInfo {
+        let mut data = Vec::new();
+        directory.encode(&mut data).unwrap();
+        upload_blob(store, tag, &data).await
+    }
+
+    fn exec_file(name: &str, digest: DigestInfo) -> FileNode {
+        FileNode {
+            name: name.to_string(),
+            digest: Some(digest.into()),
+            is_executable: true,
+            ..Default::default()
+        }
+    }
+
+    fn data_file(name: &str, digest: DigestInfo) -> FileNode {
+        FileNode {
+            name: name.to_string(),
+            digest: Some(digest.into()),
+            is_executable: false,
+            ..Default::default()
+        }
+    }
+
+    fn dir_node(name: &str, digest: DigestInfo) -> DirectoryNode {
+        DirectoryNode {
+            name: name.to_string(),
+            digest: Some(digest.into()),
+        }
+    }
+
+    fn filesystem_store_of(cas_store: &FastSlowStore) -> Arc<FilesystemStore> {
+        cas_store
+            .fast_store()
+            .downcast_ref::<FilesystemStore>(None)
+            .unwrap()
+            .get_arc()
+            .unwrap()
+    }
+
+    /// An executable input is the filesystem store's one executable variant
+    /// of its blob, hardlinked: the same inode in every place the digest
+    /// appears (two subdirectories here, and the action's tree), read-only
+    /// with the execute bit, and nothing copied.
+    #[cfg(not(target_os = "macos"))]
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn test_executable_hardlinks_store_variant() -> Result<(), Error> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp_dir = TempDir::new().unwrap();
+        let (cas_store, slow_store) = make_fast_slow_store(&temp_dir).await;
+        let script = upload_blob(&slow_store, 7, b"#!/bin/sh\necho ran\n").await;
+        let sub = upload_directory(
+            &slow_store,
+            8,
+            &ProtoDirectory {
+                files: vec![exec_file("run.sh", script)],
+                ..Default::default()
+            },
+        )
+        .await;
+        let other_sub = upload_directory(
+            &slow_store,
+            9,
+            &ProtoDirectory {
+                files: vec![exec_file("run.sh", script), exec_file("again.sh", script)],
+                ..Default::default()
+            },
+        )
+        .await;
+        let root = upload_directory(
+            &slow_store,
+            10,
+            &ProtoDirectory {
+                directories: vec![dir_node("a", sub), dir_node("b", other_sub)],
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                max_entries: 10,
+                max_size_bytes: 1024 * 1024,
+                cache_root: temp_dir.path().join("cache"),
+                ..Default::default()
+            },
+            cas_store.clone(),
+        )
+        .await?;
+        let dest = temp_dir.path().join("dest");
+        cache.get_or_create(root, &dest).await?;
+
+        let variant = filesystem_store_of(&cas_store)
+            .get_executable_hardlink_source(&script)
+            .await?;
+        let variant_meta = fs::metadata(&variant).await?;
+        assert_eq!(variant_meta.permissions().mode() & 0o777, 0o555);
+        let entry = cache.get_cache_path(&root);
+        for path in [
+            entry.join("a/run.sh"),
+            entry.join("b/run.sh"),
+            entry.join("b/again.sh"),
+            dest.join("a/run.sh"),
+            dest.join("b/again.sh"),
+        ] {
+            let meta = fs::metadata(&path).await?;
+            assert_eq!(
+                meta.ino(),
+                variant_meta.ino(),
+                "{} must be a hardlink of the store's executable variant",
+                path.display()
+            );
+        }
+        let stats = cache.stats().await;
+        assert_eq!(stats.executable_variant_hits, 3);
+        assert_eq!(stats.file_copy_hits, 0, "nothing may be copied");
+        Ok(())
+    }
+
+    /// Sets up three one-level directories (`A`: an executable and a data
+    /// file, `B` and `C`: one data file each, of 1, 2 and 3 KiB data) in
+    /// the slow store and returns their digests.
+    async fn setup_restart_dirs(slow_store: &Store) -> [DigestInfo; 3] {
+        let script = upload_blob(slow_store, 20, b"#!/bin/sh\necho kept\n").await;
+        let mut dirs = [DigestInfo::zero_digest(); 3];
+        for (i, dir) in dirs.iter_mut().enumerate() {
+            let tag = 21 + u8::try_from(i).unwrap() * 2;
+            let data = upload_blob(slow_store, tag, &vec![tag; 1024 * (i + 1)]).await;
+            let mut files = vec![data_file("data.bin", data)];
+            if i == 0 {
+                files.push(exec_file("run.sh", script));
+            }
+            *dir = upload_directory(
+                slow_store,
+                tag + 1,
+                &ProtoDirectory {
+                    files,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+        dirs
+    }
+
+    fn restart_config(
+        temp_dir: &TempDir,
+        max_entries: usize,
+        max_size_bytes: u64,
+    ) -> DirectoryCacheConfig {
+        DirectoryCacheConfig {
+            max_entries,
+            max_size_bytes,
+            cache_root: temp_dir.path().join("cache"),
+            ..Default::default()
+        }
+    }
+
+    /// A restarted worker (a new store and cache over the same disk) keeps an
+    /// entry whose record, tree and `Directory` agree — the same files, a hit
+    /// at once — and drops one whose tree lost a file, one without a record,
+    /// a record without a tree, and a stale temp tree; a dropped entry is
+    /// built again on its next use.
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn test_restart_keeps_valid_entries_and_drops_stale_ones() -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let slow = MemoryStore::new(&MemorySpec::default());
+        let slow_store = Store::new(slow.clone());
+        let [a, b, c] = setup_restart_dirs(&slow_store).await;
+        let cache_root = temp_dir.path().join("cache");
+
+        let run_inode = {
+            let cas_store = make_fast_slow_store_over(&temp_dir, slow.clone()).await;
+            let cache =
+                DirectoryCache::new(restart_config(&temp_dir, 10, 1024 * 1024), cas_store).await?;
+            for (i, digest) in [a, b, c].into_iter().enumerate() {
+                cache
+                    .get_or_create(digest, &temp_dir.path().join(format!("dest{i}")))
+                    .await?;
+            }
+            fs::metadata(cache.get_cache_path(&a).join("run.sh"))
+                .await?
+                .ino()
+        };
+
+        // B's tree loses a file; C's record is gone; a record without a tree
+        // and a temp tree of the previous process are left behind.
+        fs::remove_file(cache_root.join(format!("{b}")).join("data.bin")).await?;
+        fs::remove_file(cache_root.join(format!("{c}.entry"))).await?;
+        let stray_digest = DigestInfo::new([99; 32], 7);
+        fs::write(cache_root.join(format!("{stray_digest}.entry")), "7\n").await?;
+        fs::create_dir_all(cache_root.join(".tmp-41/sub")).await?;
+
+        let cas_store = make_fast_slow_store_over(&temp_dir, slow.clone()).await;
+        let cache =
+            DirectoryCache::new(restart_config(&temp_dir, 10, 1024 * 1024), cas_store).await?;
+        let stats = cache.stats().await;
+        assert_eq!(stats.kept_entries, 1, "only A is whole");
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.total_size_bytes, 1024 + 20);
+        for gone in [
+            cache_root.join(format!("{b}")),
+            cache_root.join(format!("{b}.entry")),
+            cache_root.join(format!("{c}")),
+            cache_root.join(format!("{stray_digest}.entry")),
+            cache_root.join(".tmp-41"),
+        ] {
+            assert!(
+                fs::symlink_metadata(&gone).await.is_err(),
+                "{} must be swept at startup",
+                gone.display()
+            );
+        }
+
+        let kept_run = cache.get_cache_path(&a).join("run.sh");
+        assert_eq!(
+            fs::metadata(&kept_run).await?.ino(),
+            run_inode,
+            "the kept entry's files must be the same files"
+        );
+        let dest = temp_dir.path().join("after-a");
+        assert!(
+            cache.get_or_create(a, &dest).await?,
+            "a kept entry must be a hit"
+        );
+        assert_eq!(fs::metadata(dest.join("run.sh")).await?.ino(), run_inode);
+        assert_eq!(fs::read(dest.join("data.bin")).await?, vec![21u8; 1024]);
+
+        let dest = temp_dir.path().join("after-b");
+        assert!(
+            !cache.get_or_create(b, &dest).await?,
+            "a dropped entry must be built again"
+        );
+        assert_eq!(fs::read(dest.join("data.bin")).await?, vec![23u8; 2048]);
+        Ok(())
+    }
+
+    /// Kept entries count against the bounds: a restart under a smaller
+    /// `max_entries`, then under a smaller `max_size_bytes`, keeps only the
+    /// most recently published entries that fit.
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn test_restart_keeps_entries_within_bounds() -> Result<(), Error> {
+        let temp_dir = TempDir::new().unwrap();
+        let slow = MemoryStore::new(&MemorySpec::default());
+        let [a, b, c] = setup_restart_dirs(&Store::new(slow.clone())).await;
+        {
+            let cas_store = make_fast_slow_store_over(&temp_dir, slow.clone()).await;
+            let cache =
+                DirectoryCache::new(restart_config(&temp_dir, 10, 1024 * 1024), cas_store).await?;
+            for (i, digest) in [a, b, c].into_iter().enumerate() {
+                cache
+                    .get_or_create(digest, &temp_dir.path().join(format!("dest{i}")))
+                    .await?;
+                // Records' times order the kept entries; keep them apart.
+                tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        let cache = DirectoryCache::new(
+            restart_config(&temp_dir, 2, 1024 * 1024),
+            make_fast_slow_store_over(&temp_dir, slow.clone()).await,
+        )
+        .await?;
+        let stats = cache.stats().await;
+        assert_eq!((stats.entries, stats.kept_entries), (2, 2));
+        assert!(!cache.get_cache_path(&a).exists(), "the oldest must go");
+        assert!(cache.get_cache_path(&b).exists() && cache.get_cache_path(&c).exists());
+        drop(cache);
+
+        let cache = DirectoryCache::new(
+            restart_config(&temp_dir, 10, 3 * 1024),
+            make_fast_slow_store_over(&temp_dir, slow).await,
+        )
+        .await?;
+        let stats = cache.stats().await;
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.total_size_bytes, 3 * 1024);
+        assert!(!cache.get_cache_path(&b).exists());
+        assert!(cache.get_cache_path(&c).exists());
         Ok(())
     }
 
