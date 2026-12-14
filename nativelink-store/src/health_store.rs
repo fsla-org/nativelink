@@ -19,7 +19,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -48,7 +48,10 @@ use crate::store_manager::StoreManager;
 const COMMIT_GRACE: u32 = 6;
 
 /// Whether an error is the tier's own (it is down), not the answer about one
-/// key or the caller's going away.
+/// key. A caller that goes away drops its call, which never comes back as an
+/// error, so a `Cancelled` from the tier is the tier's: a gRPC tier answers so
+/// when the connection under the call closes (a refused port's connection
+/// given up), and that is no answer.
 pub const fn is_fault(error: &Error) -> bool {
     !matches!(
         error.code,
@@ -58,7 +61,6 @@ pub const fn is_fault(error: &Error) -> bool {
             | Code::OutOfRange
             | Code::AlreadyExists
             | Code::FailedPrecondition
-            | Code::Cancelled
     )
 }
 
@@ -84,6 +86,8 @@ pub struct HealthStore {
     timeout: Option<Duration>,
     recheck: Duration,
     state: Mutex<State>,
+    /// Whether a probe set off by an abandoned call is running.
+    probing_abandoned: AtomicBool,
     weak_self: Weak<Self>,
     #[metric(help = "Times the tier went down.")]
     faults: AtomicU64,
@@ -93,6 +97,35 @@ pub struct HealthStore {
     absent_reads: AtomicU64,
     #[metric(help = "Writes skipped (drained, never replayed) while the tier was down.")]
     skipped_writes: AtomicU64,
+    #[metric(help = "Calls whose caller gave up before the tier answered.")]
+    abandoned_calls: AtomicU64,
+}
+
+/// A call handed to the tier, until the tier gives its outcome (`settle`).
+/// One its caller gives up first -- dropped, or its own stream broken --
+/// leaves a probe behind, bounded by the timeout. A caller whose deadline is
+/// shorter than the timeout (Bazel's `--remote_timeout`, 60 s by default)
+/// drops the call and its timer with it, so without the probe a tier that
+/// never answers stays up for every caller and each of them waits out its own
+/// deadline on it.
+struct Admitted<'a> {
+    store: &'a HealthStore,
+    call: &'static str,
+    settled: bool,
+}
+
+impl Admitted<'_> {
+    const fn settle(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.store.probe_abandoned(self.call);
+        }
+    }
 }
 
 /// Where a forwarded stream failed: at the tier, at the caller, or by moving
@@ -148,10 +181,12 @@ impl HealthStore {
             timeout: (spec.timeout_s != 0).then(|| Duration::from_secs(spec.timeout_s)),
             recheck: Duration::from_secs(spec.recheck_s.max(1)),
             state: Mutex::new(State::default()),
+            probing_abandoned: AtomicBool::new(false),
             faults: AtomicU64::new(0),
             absent_checks: AtomicU64::new(0),
             absent_reads: AtomicU64::new(0),
             skipped_writes: AtomicU64::new(0),
+            abandoned_calls: AtomicU64::new(0),
         });
         if let Some(why) = down {
             this.fault(&why);
@@ -197,6 +232,39 @@ impl HealthStore {
             }
         }
         None
+    }
+
+    /// A call admitted to the tier, watched until it settles.
+    const fn admitted(&self, call: &'static str) -> Admitted<'_> {
+        Admitted {
+            store: self,
+            call,
+            settled: false,
+        }
+    }
+
+    /// A call's caller gave up before the tier answered: a probe in the
+    /// background, which no caller can drop, decides within the timeout
+    /// whether the tier is down. One such probe runs at a time.
+    fn probe_abandoned(&self, call: &str) {
+        self.abandoned_calls.fetch_add(1, Ordering::Relaxed);
+        if !self.is_up() || self.probing_abandoned.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(this) = self.weak_self.upgrade() else {
+            self.probing_abandoned.store(false, Ordering::Release);
+            return;
+        };
+        info!(
+            tier = self.name,
+            call,
+            timeout = ?self.timeout,
+            "health: a call's caller gave up before the tier answered; a probe decides within the timeout whether the tier is down"
+        );
+        background_spawn!("health_probe_abandoned", async move {
+            this.probe().await;
+            this.probing_abandoned.store(false, Ordering::Release);
+        });
     }
 
     /// One existence check of one key, bounded by the timeout: an answer
@@ -332,7 +400,10 @@ impl StoreDriver for HealthStore {
             results.fill(None);
             return Ok(());
         };
-        match self.within(backend.has_with_results(keys, results)).await {
+        let mut admitted = self.admitted("an existence check");
+        let answer = self.within(backend.has_with_results(keys, results)).await;
+        admitted.settle();
+        match answer {
             Ok(()) => {
                 self.answered();
                 Ok(())
@@ -360,6 +431,7 @@ impl StoreDriver for HealthStore {
             self.skipped_writes.fetch_add(1, Ordering::Relaxed);
             return reader.drain().await;
         };
+        let mut admitted = self.admitted("a write");
         let (mut tx, rx) = make_buf_channel_pair();
         let mut sent: u64 = 0;
         let write = async move { backend.update(key.borrow(), rx, size_info).await };
@@ -398,6 +470,11 @@ impl StoreDriver for HealthStore {
             }
         }
         .await;
+        // A caller whose stream broke leaves the tier's state unknown: the
+        // call stays unsettled and its drop sets off a probe.
+        if !matches!(outcome, Err(Broke::Caller(_))) {
+            admitted.settle();
+        }
         let why = match outcome {
             Ok(size) => {
                 self.answered();
@@ -430,6 +507,7 @@ impl StoreDriver for HealthStore {
             self.absent_reads.fetch_add(1, Ordering::Relaxed);
             return Err(self.absent("a read"));
         };
+        let mut admitted = self.admitted("a read");
         let (mut tx, mut rx) = make_buf_channel_pair();
         let read_key = key.borrow().into_owned();
         // The writer half lives inside the read, so a read that ends early
@@ -453,7 +531,11 @@ impl StoreDriver for HealthStore {
                 writer.send(chunk).await.map_err(Broke::Caller)?;
             }
         };
-        let why = match tokio::try_join!(read, forward) {
+        let outcome = tokio::try_join!(read, forward);
+        if !matches!(outcome, Err(Broke::Caller(_))) {
+            admitted.settle();
+        }
+        let why = match outcome {
             Ok(((), ())) => {
                 self.answered();
                 return Ok(());
