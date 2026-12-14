@@ -29,6 +29,7 @@ use nativelink_config::schedulers::{
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
+use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_scheduler::default_scheduler_factory::{
     referenced_schedulers, scheduler_factory_with_schedulers,
 };
@@ -44,6 +45,7 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
+use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
 use nativelink_util::telemetry::ClientHeaders;
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
@@ -761,7 +763,12 @@ fn completed(exit_code: i32, error: Option<Error>) -> ActionStage {
         error,
         execution_metadata: ExecutionMetadata {
             worker: "box".to_string(),
+            queued_timestamp: at - std::time::Duration::from_secs(4),
             worker_start_timestamp: at,
+            input_fetch_start_timestamp: at,
+            input_fetch_completed_timestamp: at + std::time::Duration::from_millis(1_500),
+            execution_start_timestamp: at + std::time::Duration::from_millis(1_500),
+            execution_completed_timestamp: at + std::time::Duration::from_millis(11_500),
             worker_completed_timestamp: at + std::time::Duration::from_millis(12_500),
             ..ExecutionMetadata::default()
         },
@@ -955,6 +962,12 @@ async fn a_lost_attempt_is_placed_again_and_the_client_keeps_its_operation() -> 
         (&json!("NEBIUS"), &json!("result"), &json!(0))
     );
     assert_eq!(done[1]["duration_s"], json!(12.5));
+    // The command's own run and its staging, and when the step was queued and
+    // its worker began it (a box's first step: its cold start's end).
+    assert_eq!(done[1]["run_s"], json!(10.0));
+    assert_eq!(done[1]["staging_s"], json!(1.5));
+    assert_eq!(done[1]["queued_at"], json!(996.0));
+    assert_eq!(done[1]["worker_start_at"], json!(1000.0));
     // A lookup of the operation (WaitExecution) finds the retry, not the lost
     // attempt.
     let filters_before = nebius.filter_count();
@@ -1155,6 +1168,54 @@ async fn the_placer_is_handed_the_named_client_headers() -> Result<(), Error> {
     let places = placer.of("place");
     assert_eq!(places[0]["headers"], json!({"x-fsla-time-value": "0"}));
     assert_eq!(places[1]["headers"], json!({}));
+    Ok(())
+}
+
+/// The placer is handed what Bazel's `RequestMetadata` says the action is --
+/// its mnemonic, its target's label and its configuration's id -- from the
+/// action's first request, and `null` for each where the client sent none.
+#[nativelink_test]
+async fn the_placer_is_handed_the_action_s_mnemonic_target_and_configuration() -> Result<(), Error>
+{
+    use opentelemetry::KeyValue;
+    use opentelemetry::baggage::BaggageExt;
+    use opentelemetry::context::FutureExt;
+
+    let modal = RecordingScheduler::new("MODAL", &[]);
+    let cloud = RecordingScheduler::new("CLOUD", &[]);
+    let placer = FakePlacer::start(|_, _| json!({"scheduler": "MODAL"}));
+    let router = PlatformRouterScheduler::new(
+        &placed_spec(&placer.socket, &["MODAL"], 2),
+        &children(&[&modal, &cloud]),
+    )?;
+    let metadata = request_metadata_to_baggage(&RequestMetadata {
+        action_mnemonic: "CudaArmCompile".to_string(),
+        target_id: "//csrc/fsla:carry".to_string(),
+        configuration_id: "k8-opt".to_string(),
+        ..Default::default()
+    });
+    let context = opentelemetry::Context::current()
+        .with_baggage(vec![KeyValue::new(BAZEL_METADATA_KEY, metadata)]);
+    router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .with_context(context)
+        .await?;
+    router
+        .add_action(
+            OperationId::default(),
+            action_with(&[("gpu_arch", "sm_90a")]),
+        )
+        .await?;
+    let places = placer.of("place");
+    assert_eq!(places[0]["mnemonic"], json!("CudaArmCompile"));
+    assert_eq!(places[0]["target"], json!("//csrc/fsla:carry"));
+    assert_eq!(places[0]["configuration"], json!("k8-opt"));
+    assert_eq!(places[1]["mnemonic"], Value::Null);
+    assert_eq!(places[1]["target"], Value::Null);
+    assert_eq!(places[1]["configuration"], Value::Null);
     Ok(())
 }
 

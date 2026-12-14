@@ -37,8 +37,11 @@ use nativelink_util::background_spawn;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
-use nativelink_util::origin_event::OriginMetadata;
+use nativelink_util::origin_event::{
+    BAZEL_METADATA_KEY, OriginMetadata, request_metadata_from_baggage,
+};
 use nativelink_util::telemetry::ClientHeaders;
+use opentelemetry::baggage::BaggageExt;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -207,7 +210,11 @@ impl Placer {
             let mut error = error;
             loop {
                 if started.elapsed() + pause > END_RETRY_FOR {
-                    warn!(?error, "{what}, after retrying for {} s", END_RETRY_FOR.as_secs());
+                    warn!(
+                        ?error,
+                        "{what}, after retrying for {} s",
+                        END_RETRY_FOR.as_secs()
+                    );
                     return;
                 }
                 tokio::time::sleep(pause).await;
@@ -274,6 +281,14 @@ fn seconds_between(start: SystemTime, end: SystemTime) -> Option<f64> {
     end.duration_since(start).ok().map(|d| d.as_secs_f64())
 }
 
+/// A result's timestamp as seconds since the epoch, where it is set.
+fn epoch_seconds(at: SystemTime) -> Option<f64> {
+    if at == UNIX_EPOCH {
+        return None;
+    }
+    at.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
+}
+
 /// Where a placed action is now: its attempt, the child running it and the
 /// child's own name for it.
 #[derive(Debug)]
@@ -284,6 +299,39 @@ struct PlacementState {
     tried: Vec<usize>,
     /// The attempts whose end the placer has heard.
     reported: HashSet<u32>,
+}
+
+/// What a step is, as Bazel names it in the `RequestMetadata` it sends with
+/// every Execute (`build.bazel.remote.execution.v2.RequestMetadata`): the
+/// action's mnemonic, its target's label and its configuration's id. The
+/// placer keys a step's history by them; a client that sends none places
+/// all the same.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct StepIdentity {
+    mnemonic: Option<String>,
+    target: Option<String>,
+    configuration: Option<String>,
+}
+
+impl StepIdentity {
+    /// The request being served's, from the baggage the origin middleware
+    /// decodes Bazel's header into; each empty field `None`.
+    fn current() -> Self {
+        let context = opentelemetry::Context::current();
+        let Some(metadata) = context
+            .baggage()
+            .get(BAZEL_METADATA_KEY)
+            .and_then(|value| request_metadata_from_baggage(value.as_str()).ok())
+        else {
+            return Self::default();
+        };
+        let some = |text: String| (!text.is_empty()).then_some(text);
+        Self {
+            mnemonic: some(metadata.action_mnemonic),
+            target: some(metadata.target_id),
+            configuration: some(metadata.configuration_id),
+        }
+    }
 }
 
 /// A placed action: what it is, its candidates, and where it is now.
@@ -300,6 +348,10 @@ struct Placement {
     /// The client headers the placer is handed (`PlacerSpec::headers`), from
     /// the action's first request.
     headers: BTreeMap<String, String>,
+    /// What Bazel's `RequestMetadata` says the action is, from its first
+    /// request: its mnemonic, its target's label and its configuration's id,
+    /// each `None` where the client sent none (`StepIdentity::current`).
+    identity: StepIdentity,
     state: async_lock::Mutex<PlacementState>,
     /// The `PlacedActionStateResult`s alive for the operation: when the last
     /// goes before its attempt ended, the placer hears that attempt end
@@ -505,6 +557,9 @@ impl Shared {
                 "headers": placement.headers,
                 "absent": absent,
                 "program": survey.and_then(|survey| survey.program.as_deref()),
+                "mnemonic": placement.identity.mnemonic,
+                "target": placement.identity.target,
+                "configuration": placement.identity.configuration,
             }))
             .await?;
         if let Some(Value::String(name)) = answer.get("scheduler") {
@@ -687,6 +742,14 @@ impl Shared {
             "duration_s": metadata.and_then(|m| {
                 seconds_between(m.worker_start_timestamp, m.worker_completed_timestamp)
             }),
+            "run_s": metadata.and_then(|m| {
+                seconds_between(m.execution_start_timestamp, m.execution_completed_timestamp)
+            }),
+            "staging_s": metadata.and_then(|m| {
+                seconds_between(m.input_fetch_start_timestamp, m.input_fetch_completed_timestamp)
+            }),
+            "queued_at": metadata.and_then(|m| epoch_seconds(m.queued_timestamp)),
+            "worker_start_at": metadata.and_then(|m| epoch_seconds(m.worker_start_timestamp)),
             "worker": metadata.map(|m| m.worker.clone()),
             "retried": retried,
         })
@@ -1016,6 +1079,7 @@ impl PlatformRouterScheduler {
             action_info,
             candidates,
             headers,
+            identity: StepIdentity::current(),
             state: async_lock::Mutex::new(PlacementState {
                 attempt: 0,
                 child: 0,
