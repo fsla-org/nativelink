@@ -677,59 +677,37 @@ impl From<ExecutionMetadata> for ExecutedActionMetadata {
 impl TryFrom<ExecutedActionMetadata> for ExecutionMetadata {
     type Error = Error;
 
+    /// REAPI leaves every timestamp optional; a missing one is the epoch.
     fn try_from(eam: ExecutedActionMetadata) -> Result<Self, Error> {
         Ok(Self {
             worker: eam.worker,
             queued_timestamp: eam
                 .queued_timestamp
-                .err_tip(|| "Expected queued_timestamp to exist in ExecutedActionMetadata")?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             worker_start_timestamp: eam
                 .worker_start_timestamp
-                .err_tip(|| "Expected worker_start_timestamp to exist in ExecutedActionMetadata")?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             worker_completed_timestamp: eam
                 .worker_completed_timestamp
-                .err_tip(|| {
-                    "Expected worker_completed_timestamp to exist in ExecutedActionMetadata"
-                })?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             input_fetch_start_timestamp: eam
                 .input_fetch_start_timestamp
-                .err_tip(|| {
-                    "Expected input_fetch_start_timestamp to exist in ExecutedActionMetadata"
-                })?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             input_fetch_completed_timestamp: eam
                 .input_fetch_completed_timestamp
-                .err_tip(|| {
-                    "Expected input_fetch_completed_timestamp to exist in ExecutedActionMetadata"
-                })?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             execution_start_timestamp: eam
                 .execution_start_timestamp
-                .err_tip(|| {
-                    "Expected execution_start_timestamp to exist in ExecutedActionMetadata"
-                })?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             execution_completed_timestamp: eam
                 .execution_completed_timestamp
-                .err_tip(|| {
-                    "Expected execution_completed_timestamp to exist in ExecutedActionMetadata"
-                })?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             output_upload_start_timestamp: eam
                 .output_upload_start_timestamp
-                .err_tip(|| {
-                    "Expected output_upload_start_timestamp to exist in ExecutedActionMetadata"
-                })?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
             output_upload_completed_timestamp: eam
                 .output_upload_completed_timestamp
-                .err_tip(|| {
-                    "Expected output_upload_completed_timestamp to exist in ExecutedActionMetadata"
-                })?
-                .try_into()?,
+                .map_or(Ok(SystemTime::UNIX_EPOCH), SystemTime::try_from)?,
         })
     }
 }
@@ -1103,16 +1081,14 @@ impl TryFrom<ProtoActionResult> for ActionResult {
             exit_code: val.exit_code,
             stdout_digest: val
                 .stdout_digest
-                .err_tip(|| "Expected stdout_digest to be set on ExecuteResponse msg")?
-                .try_into()?,
+                .map_or_else(|| Ok(DigestInfo::zero_digest()), DigestInfo::try_from)?,
             stderr_digest: val
                 .stderr_digest
-                .err_tip(|| "Expected stderr_digest to be set on ExecuteResponse msg")?
-                .try_into()?,
-            execution_metadata: val
-                .execution_metadata
-                .err_tip(|| "Expected execution_metadata to be set on ExecuteResponse msg")?
-                .try_into()?,
+                .map_or_else(|| Ok(DigestInfo::zero_digest()), DigestInfo::try_from)?,
+            execution_metadata: val.execution_metadata.map_or_else(
+                || Ok(ExecutionMetadata::default()),
+                ExecutionMetadata::try_from,
+            )?,
             server_logs: HashMap::default(),
             error: None,
             message: String::new(),
@@ -1124,9 +1100,12 @@ impl TryFrom<ExecuteResponse> for ActionStage {
     type Error = Error;
 
     fn try_from(execute_response: ExecuteResponse) -> Result<Self, Error> {
-        let proto_action_result = execute_response
-            .result
-            .err_tip(|| "Expected result to be set on ExecuteResponse msg")?;
+        // REAPI leaves the result, the stdout and stderr digests and the execution
+        // metadata optional: a response carrying only a failure `status` has no
+        // result, and an action with no stdout has no stdout digest. A missing
+        // digest is the empty blob's, and the response's `status` is the action's
+        // error either way.
+        let proto_action_result = execute_response.result.unwrap_or_default();
         let action_result = ActionResult {
             output_files: proto_action_result
                 .output_files
@@ -1144,16 +1123,14 @@ impl TryFrom<ExecuteResponse> for ActionStage {
 
             stdout_digest: proto_action_result
                 .stdout_digest
-                .err_tip(|| "Expected stdout_digest to be set on ExecuteResponse msg")?
-                .try_into()?,
+                .map_or_else(|| Ok(DigestInfo::zero_digest()), DigestInfo::try_from)?,
             stderr_digest: proto_action_result
                 .stderr_digest
-                .err_tip(|| "Expected stderr_digest to be set on ExecuteResponse msg")?
-                .try_into()?,
-            execution_metadata: proto_action_result
-                .execution_metadata
-                .err_tip(|| "Expected execution_metadata to be set on ExecuteResponse msg")?
-                .try_into()?,
+                .map_or_else(|| Ok(DigestInfo::zero_digest()), DigestInfo::try_from)?,
+            execution_metadata: proto_action_result.execution_metadata.map_or_else(
+                || Ok(ExecutionMetadata::default()),
+                ExecutionMetadata::try_from,
+            )?,
             server_logs: execute_response.server_logs.try_map(|v| {
                 v.digest
                     .err_tip(|| "Expected digest to be set on LogFile msg")?

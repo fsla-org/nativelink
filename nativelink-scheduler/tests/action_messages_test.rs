@@ -17,7 +17,9 @@ use std::time::SystemTime;
 
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
-use nativelink_proto::build::bazel::remote::execution::v2::ExecuteResponse;
+use nativelink_proto::build::bazel::remote::execution::v2::{
+    ActionResult as ProtoActionResult, ExecuteResponse,
+};
 use nativelink_proto::google::longrunning::{Operation, operation};
 use nativelink_proto::google::rpc::Status;
 use nativelink_util::action_messages::{
@@ -93,5 +95,69 @@ async fn execute_response_status_message_is_some_on_success_test() -> Result<(),
     // This was once discovered to be None, which is why this test exists.
     assert_eq!(execute_response.status, Some(Status::default()));
 
+    Ok(())
+}
+
+fn completed(response: ExecuteResponse) -> Result<ActionResult, Error> {
+    match ActionStage::try_from(response)? {
+        ActionStage::Completed(result) => Ok(result),
+        other => panic!("Expected Completed, got: {other:?}"),
+    }
+}
+
+#[nativelink_test]
+async fn execute_response_without_stdout_digest_and_exit_zero_test() -> Result<(), Error> {
+    let result = completed(ExecuteResponse {
+        result: Some(ProtoActionResult {
+            exit_code: 0,
+            ..ProtoActionResult::default()
+        }),
+        status: Some(Status::default()),
+        ..ExecuteResponse::default()
+    })?;
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stdout_digest, DigestInfo::zero_digest());
+    assert_eq!(result.stderr_digest, DigestInfo::zero_digest());
+    assert_eq!(result.error, None);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn execute_response_without_stdout_digest_and_nonzero_exit_test() -> Result<(), Error> {
+    let result = completed(ExecuteResponse {
+        result: Some(ProtoActionResult {
+            exit_code: 1,
+            ..ProtoActionResult::default()
+        }),
+        ..ExecuteResponse::default()
+    })?;
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.stdout_digest, DigestInfo::zero_digest());
+    assert_eq!(result.stderr_digest, DigestInfo::zero_digest());
+    Ok(())
+}
+
+#[nativelink_test]
+async fn execute_response_error_status_without_result_test() -> Result<(), Error> {
+    let result = completed(ExecuteResponse {
+        result: None,
+        status: Some(Status {
+            code: 13,
+            message: "the provider killed the action".to_string(),
+            details: vec![],
+        }),
+        ..ExecuteResponse::default()
+    })?;
+    let error = result
+        .error
+        .expect("the upstream status is the action's error");
+    assert_eq!(error.code, tonic::Code::Internal);
+    assert!(
+        error
+            .messages
+            .iter()
+            .any(|m| m.contains("the provider killed the action")),
+        "{error:?}"
+    );
     Ok(())
 }
